@@ -11,7 +11,7 @@ const model = wrapLanguageModel({ model: anthropic('claude-opus-5-5'), middlewar
 const { text } = await generateText({ model, prompt: 'Where is order 1042?' });
 ```
 
-> Private preview. Not yet released.
+> Early release (0.x): APIs may change before 1.0. Not on npm yet: install from GitHub as shown below.
 
 **Docs:** https://docs.autessa.com | **Get an API key:** https://builder.autessa.com/get-api-key | See your credits and limits in [Usage & limits](https://builder.autessa.com/company/usage).
 
