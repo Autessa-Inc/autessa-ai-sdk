@@ -11,7 +11,7 @@ const model = wrapLanguageModel({ model: anthropic('claude-opus-5-5'), middlewar
 const { text } = await generateText({ model, prompt: 'Where is order 1042?' });
 ```
 
-> Early release (0.x): APIs may change before 1.0. Not on npm yet: install from GitHub as shown below.
+> Early release (0.x): APIs may change before 1.0.
 
 **Docs:** https://docs.autessa.com | **Get an API key:** https://builder.autessa.com/get-api-key | See your credits and limits in [Usage & limits](https://builder.autessa.com/company/usage).
 
@@ -47,30 +47,9 @@ Each check can be turned off with `checks`. Details of what happens when a check
 
 **1. Install**
 
-Today, nothing is on npm yet, so pack from a clone. Its `vendor/` folder holds the Autessa packages it needs. The repos are private for now, so you need read access to them. Sign in first: `gh auth login`, then `gh auth setup-git`.
-
 ```bash
-git clone https://github.com/Autessa-Inc/autessa-ai-sdk
-cd autessa-ai-sdk
-npm ci
-npm pack
-cd ../your-app
-npm install ../autessa-ai-sdk/vendor/*.tgz ../autessa-ai-sdk/autessa-ai-sdk-0.1.0.tgz ai @ai-sdk/anthropic
+npm install @autessa/ai-sdk ai @ai-sdk/anthropic
 ```
-
-On Windows (PowerShell):
-
-```powershell
-git clone https://github.com/Autessa-Inc/autessa-ai-sdk
-cd autessa-ai-sdk
-npm ci
-npm pack
-cd ..\your-app
-# PowerShell doesn't expand *.tgz for npm, so list the files first:
-npm install (Get-ChildItem ..\autessa-ai-sdk\vendor\*.tgz).FullName ..\autessa-ai-sdk\autessa-ai-sdk-0.1.0.tgz ai @ai-sdk/anthropic
-```
-
-After release: `npm install @autessa/ai-sdk ai @ai-sdk/anthropic`
 
 **2. Set your keys**
 
@@ -349,15 +328,7 @@ npm install
 npm run check      # typecheck, tests, build
 ```
 
-`package.json` declares `@autessa/core`, `@autessa/cards`, `@autessa/firewall`, `@autessa/agents`, `@autessa/synth` and `@autessa/evals` as `^0.1.0` ranges. Until they are published to npm, `package-lock.json` resolves them to the packed builds in `vendor/*.tgz`, so `npm install` and `npm ci` work offline. After changing those packages in a sibling `autessa-js` checkout, run the local pack step:
-
-```bash
-npm run vendor                 # build and pack from ../autessa-js, then re-pin the lockfile
-npm run vendor -- ../path/to/autessa-js
-npm run vendor:check           # fail if vendor/ differs from what autessa-js would pack now (vendor/SOURCE has the commit)
-```
-
-When the packages are on npm, delete `vendor/` and run `npm install` to resolve the ranges from the registry.
+`package.json` declares `@autessa/core`, `@autessa/cards`, `@autessa/firewall`, `@autessa/agents`, `@autessa/synth` and `@autessa/evals` as `^0.1.0` ranges, and they come from npm.
 
 ## License
 
