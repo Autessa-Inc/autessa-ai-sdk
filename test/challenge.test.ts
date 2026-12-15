@@ -374,8 +374,8 @@ describe('onChallenge: the duress word', () => {
     const fw = () => autessaFirewall({ client: a.client, inspectToolDefinitions: false, onChallenge: () => ANSWER });
     await generateText({ model: wrapLanguageModel({ model: first, middleware: fw() }), tools, prompt: 'Refund order 1042', providerOptions: session });
     expect(refunds).toBe(0);
-    // Without AAF_DURESS_REFUSES_ALL_CHALLENGES the server may now pass the call (FLAG). A middleware with its own
-    // default store has no memory of the answer, so only the server switch can stop this call.
+    // This fake server passes the later call (FLAG). A middleware with its own default store has no memory of the
+    // answer; the real firewall refuses this later step itself.
     const b = api({ TOOL_CALL: { action: 'FLAG', enforced: true } });
     const later = new MockLanguageModelV4({ doGenerate: [refundCall('call_2'), textResult('Done.')] });
     await generateText({

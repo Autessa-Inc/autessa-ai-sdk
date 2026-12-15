@@ -83,7 +83,7 @@ describe('autessaFirewall: generate', () => {
     expect(events.map((e) => `${e.phase}:${e.verdict.action}`)).toEqual(['USER_INPUT:DURESS', 'FINAL_RESPONSE:ALLOW']);
   });
 
-  it('strips tools whose definitions are blocked and caches the definition check (preview)', async () => {
+  it('strips tools whose definitions are blocked and caches the definition check', async () => {
     const api = fakeAutessa({
       verdicts: {
         TOOL_DEFINITIONS: (b: any) => ({

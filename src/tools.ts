@@ -23,7 +23,7 @@ export interface AutessaToolsOptions {
   exclude?: readonly string[];
   /** Ties tool runs to a conversation, for firewall checks and history. */
   sessionId?: string;
-  /** Check the tool definitions with the firewall (preview) and drop blocked ones. Default true. */
+  /** Check the tool definitions with the firewall and drop blocked ones. Default true. */
   inspectDefinitions?: boolean;
   /** Firewall policy for the definition check. */
   policyName?: string;
