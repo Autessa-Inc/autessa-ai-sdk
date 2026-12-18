@@ -4,11 +4,10 @@ import { MockLanguageModelV4, convertArrayToReadableStream } from 'ai/test';
 import type { LanguageModelV4GenerateResult, LanguageModelV4StreamPart } from '@ai-sdk/provider';
 import { AuthError, BUDGET_HINT } from '@autessa/core';
 import { autessaFirewall, sharedToolDefinitionCache, type VerdictEvent } from '../src/index';
-import { followsFailOpen } from '../src/failure';
 import { fakeAutessa } from './fakeAutessa';
 
-// failOpen is for an Autessa that can't answer. A setup problem (no key, a rejected key, no permission, no credit,
-// a refused request) always fails the call with its hint, so an app never runs unchecked without anyone noticing.
+// failOpen is for an Autessa that can't answer. Every other error fails the call, so an app never runs unchecked
+// without anyone noticing.
 
 const usage = {
   inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
@@ -22,7 +21,7 @@ const textStream = (chunks: string[]): LanguageModelV4StreamPart[] => [
   { type: 'text-end', id: 't1' },
   { type: 'finish', finishReason: { unified: 'stop', raw: 'end_turn' }, usage },
 ];
-const SESSION = 'conv-fail-open';
+const SESSION = 'conversation-fail-open';
 
 /** A fetch that answers every firewall check with `status` and `body`. */
 function answering(status: number, body: unknown): typeof fetch {
@@ -103,14 +102,19 @@ describe('failOpen never hides a setup problem', () => {
     expect(mock.doGenerateCalls).toHaveLength(0);
   });
 
-  it('a rejected key on verify fails the call instead of counting as not verified', async () => {
-    const api = fakeAutessa({
-      verdicts: { USER_INPUT: { action: 'CHALLENGE', enforced: true, challenge: { challengeId: 'ch-1', prompt: 'Enter the word.' } } },
-      routes: { '/clients/aaf/challenge/verify': () => ({ status: 401, body: { errors: ['Invalid API key'] } }) },
-    });
-    const { err, modelRan } = await run(api.client, { onChallenge: () => 'lantern' });
+  it.each([
+    ['an answer that is not JSON', (async () => new Response('<html>gateway</html>', { status: 200 })) as typeof fetch],
+    ['an answer with no action', answering(200, { ok: true })],
+    ['an empty answer', answering(200, null)],
+    ['a refused session id', answering(403, { errors: ['refused'], errorCode: 'SESSION_INVALID' })],
+    ['a session check the server could not make', answering(503, { errors: ['refused'], errorCode: 'SESSION_CHECK_UNAVAILABLE' })],
+  ])('%s fails the call', async (_label, fetchFn) => {
+    // The session starts; only the check gets this answer.
+    const api = fakeAutessa();
+    const checks: typeof fetch = (input, init) => (String(input).endsWith('/inspect') ? fetchFn(input, init) : api.fetch(input, init));
+    const { err, modelRan } = await run({ ...api.client, fetch: checks });
     expect(modelRan).toBe(false);
-    expect(err?.status).toBe(401);
+    expect(err).toBeInstanceOf(Error);
   });
 
   it('streaming (buffer): a missing key ends the stream with the error and the model never streams', async () => {
@@ -154,7 +158,6 @@ describe('failOpen still covers an Autessa that cannot answer', () => {
     ['a server error (503)', answering(503, { errors: ['unavailable'] })],
     ['a rate limit that outlasts the retries (429)', answering(429, { errors: ['slow down'] })],
     ['no connection', (async () => { throw new TypeError('fetch failed'); }) as typeof fetch],
-    ['an answer that is not JSON', (async () => new Response('<html>gateway</html>', { status: 200 })) as typeof fetch],
   ])('%s: the call continues without the check', async (_label, fetchFn) => {
     const api = fakeAutessa();
     const { text, err, modelRan } = await run({ ...api.client, fetch: fetchFn });
@@ -169,21 +172,5 @@ describe('failOpen still covers an Autessa that cannot answer', () => {
     const model = wrapLanguageModel({ model: mock, middleware: autessaFirewall({ client: { ...api.client, fetch: answering(503, { errors: ['unavailable'] }) }, sessionId: SESSION }) });
     await expect(generateText({ model, prompt: 'hi', maxRetries: 0 })).rejects.toMatchObject({ status: 503 });
     expect(mock.doGenerateCalls).toHaveLength(0);
-  });
-});
-
-describe('followsFailOpen', () => {
-  const like = (status: number, code: string) => Object.assign(new Error('x'), { status, code });
-
-  it('treats an Autessa error from another copy of the client library by its status', () => {
-    expect(followsFailOpen(like(401, 'invalid_api_key'))).toBe(false);
-    expect(followsFailOpen(like(403, 'forbidden'))).toBe(false);
-    expect(followsFailOpen(like(0, 'no_fetch'))).toBe(false);
-    expect(followsFailOpen(like(0, 'connection_error'))).toBe(true);
-    expect(followsFailOpen(like(502, 'server_error'))).toBe(true);
-  });
-
-  it('lets an aborted request (the timeout option) follow failOpen', () => {
-    expect(followsFailOpen(new DOMException('The operation timed out.', 'TimeoutError'))).toBe(true);
   });
 });

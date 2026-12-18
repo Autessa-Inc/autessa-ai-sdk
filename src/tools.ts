@@ -10,19 +10,26 @@ import {
   resolveClient,
 } from '@autessa/core';
 import { Firewall } from '@autessa/firewall';
-import { cacheScope, screenDefinitions, sharedToolDefinitionCache, type ToolDefinitionCache } from './verdict';
+import { cacheScope, screenDefinitions, sharedToolDefinitionCache, type ToolDefinitionCache } from './definitions';
 
 export interface AutessaToolsOptions {
   /** An Autessa client, or client options. Defaults to env `AUTESSA_API_KEY`. */
   client?: AutessaClient | AutessaClientOptions;
+  /** The Firewall for the definition check. Pass the one `autessaFirewall()` uses, so both share its sessions. */
+  firewall?: Firewall;
   /** Which tools to load: built-in feature tools, your company's tools, or both (default). */
   include?: ReadonlyArray<'builtin' | 'tenant'>;
   /** Only these tool names. */
   only?: readonly string[];
   /** Skip these tool names. */
   exclude?: readonly string[];
-  /** Ties tool runs to a conversation, for firewall checks and history. */
+  /**
+   * Your conversation id, for firewall checks and history. Optional: without it the definitions are checked under a
+   * new id.
+   */
   sessionId?: string;
+  /** Your id for the signed-in person, for the definition check. Pass the same one as the middleware. */
+  subjectId?: string;
   /** Check the tool definitions with the firewall and drop blocked ones. Default true. */
   inspectDefinitions?: boolean;
   /** Firewall policy for the definition check. */
@@ -48,14 +55,14 @@ const INPUT_ERROR_STATUSES = new Set([400, 404, 409, 422]);
  *   await generateText({ model, tools, prompt: 'Text +15555550123 that the order shipped' });
  */
 export async function autessaTools(options: AutessaToolsOptions = {}): Promise<ToolSet> {
-  const client = resolveClient(options.client, 'ai-sdk');
+  const client = resolveClient(options.client ?? options.firewall?.client, 'ai-sdk');
   let list: AgentTool[] = await listAgentTools(client, options.include ? { include: options.include } : {});
   if (options.only) list = list.filter((t) => options.only!.includes(t.name));
   if (options.exclude) list = list.filter((t) => !options.exclude!.includes(t.name));
 
   if (options.inspectDefinitions !== false && list.length) {
     const defs = list.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema, server: 'autessa' }));
-    const firewall = new Firewall(client);
+    const firewall = options.firewall ?? new Firewall(client);
     const sessionId = options.sessionId ?? (await randomUUID());
     const blocked = await screenDefinitions(
       options.toolDefinitionCache ?? sharedToolDefinitionCache,
@@ -64,6 +71,7 @@ export async function autessaTools(options: AutessaToolsOptions = {}): Promise<T
       (unseen) =>
         firewall.checkToolDefinitions(sessionId, unseen as never, {
           ...(options.policyName ? { policyName: options.policyName } : {}),
+          ...(options.subjectId ? { subjectId: options.subjectId } : {}),
         }),
     );
     list = list.filter((t) => !blocked.has(t.name));

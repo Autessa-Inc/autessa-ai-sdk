@@ -5,29 +5,31 @@ import type {
   LanguageModelV4FinishReason,
   LanguageModelV4FunctionTool,
   LanguageModelV4GenerateResult,
+  LanguageModelV4Message,
   LanguageModelV4Middleware,
   LanguageModelV4Prompt,
   LanguageModelV4StreamPart,
   LanguageModelV4StreamResult,
-  LanguageModelV4ToolCallPart,
-  LanguageModelV4ToolResultPart,
   LanguageModelV4ToolResultOutput,
   LanguageModelV4Usage,
 } from '@ai-sdk/provider';
-import { type AutessaClient, type AutessaClientOptions, randomUUID, sha256Hex } from '@autessa/core';
+import { type AutessaClient, type AutessaClientOptions, FIREWALL_ACTION_TEXTS, sha256Hex } from '@autessa/core';
 import {
+  DEFAULT_SAFE_REPLY,
   Firewall,
+  decide,
+  failModeApplies,
   safeReplyOf,
-  stops,
   withheldToolNames,
+  type FirewallDecision,
   type FirewallProfile,
   type InspectRequest,
   type InspectResponse,
   type Phase,
 } from '@autessa/firewall';
-import { cacheScope, screenDefinitions, sharedToolDefinitionCache, type ToolDefinitionCache } from './verdict';
-import { completeChallenge, type ChallengeOutcome, type OnChallenge } from './challenge';
-import { followsFailOpen } from './failure';
+import { cacheScope, screenDefinitions, sharedToolDefinitionCache, type ToolDefinitionCache } from './definitions';
+import { passesChallenge, type OnChallenge } from './challenge';
+import { resolveMissingSession, sessionWhenMissing, type MissingSession } from './session';
 import { MemorySessionStore, type SessionStore } from './store';
 
 /** One firewall decision, reported through `onVerdict`. */
@@ -41,74 +43,64 @@ export interface VerdictEvent {
   blockedTools?: string[];
 }
 
-/**
- * How a streamed reply is checked. `passthrough` is the deprecated name for `audit-only` (see
- * `AutessaFirewallOptions.streamMode`).
- */
-export type StreamMode = 'buffer' | 'audit-only' | 'passthrough';
-
-let warnedPassthrough = false;
-
-/** `audit-only` for either name, warning once per process for the old one. */
-function resolveStreamMode(mode: StreamMode | undefined): 'buffer' | 'audit-only' {
-  if (mode !== 'passthrough') return mode === 'audit-only' ? 'audit-only' : 'buffer';
-  if (!warnedPassthrough) {
-    warnedPassthrough = true;
-    const message =
-      "autessaFirewall: streamMode 'passthrough' is deprecated; use 'audit-only' (same behaviour). " +
-      'It only audits: blocked replies are shown and blocked tool calls run.';
-    const proc = (globalThis as { process?: { emitWarning?: (m: string, o: { type: string; code: string }) => void } }).process;
-    if (typeof proc?.emitWarning === 'function') proc.emitWarning(message, { type: 'DeprecationWarning', code: 'AUTESSA_STREAM_PASSTHROUGH' });
-    else console.warn(message);
-  }
-  return 'audit-only';
-}
-
-/** For tests: lets the deprecation warning show again. */
-export function resetDeprecationWarnings(): void {
-  warnedPassthrough = false;
-}
+/** How a streamed reply is checked. See `AutessaFirewallOptions.streamMode`. */
+export type StreamMode = 'buffer' | 'audit-only';
 
 export interface AutessaFirewallOptions {
   /** An Autessa client, or client options. Defaults to env `AUTESSA_API_KEY`. */
   client?: AutessaClient | AutessaClientOptions;
   /** Shortcut for `client: { apiKey }`. */
   apiKey?: string;
-  /** Use an existing Firewall instead of building one. */
+  /**
+   * Use an existing Firewall instead of building one. Build one for the whole server and pass it to every middleware:
+   * it keeps the signed session ids, so a conversation is started once and not on every request. It also takes the
+   * session settings: `new Firewall(client, { sessions: { secret, environment } })`.
+   */
   firewall?: Firewall;
   /**
-   * Conversation id for the firewall. Default: `providerOptions.autessa.sessionId` on the call; otherwise the
-   * id this middleware recorded on an earlier assistant message in the prompt (so every step of a multi-step
-   * `generateText`/`streamText` call, and later turns that send the same messages back, share one id);
-   * otherwise a new random id. Pass one per conversation so checks that span turns work.
+   * Your id for the conversation, from your server's records. Never take it from the browser. Default:
+   * `providerOptions.autessa.sessionId` on the call. The firewall gets a signed id made from it. A placeholder such as
+   * `demo`, and an id under 8 bytes, throws. With none, see `missingSession`.
    */
   sessionId?: string | ((params: LanguageModelV4CallOptions) => string | undefined);
+  /**
+   * What to do when the call has no conversation id. `refuse` (default) throws a `TypeError` before any firewall
+   * request. `per_call` checks each call as a new conversation (and warns once per process): tries and approvals
+   * don't carry over, and a tool call that needs an approval is stopped without waiting for one.
+   */
+  missingSession?: MissingSession;
   /** Firewall policy to apply. Default: your company's default policy. */
   policyName?: string;
-  /** The end user (caller, member) the conversation is about. */
+  /** Your id for the signed-in person the conversation is about. Sent with every check. Verification needs it. */
   subjectId?: string;
-  /** Which detection layers run: `fast`, `balanced` or `thorough`. Preview. */
+  /** Which detection layers run: `fast`, `balanced` or `thorough`. */
   profile?: FirewallProfile;
-  /** What the user sees when something is blocked and the policy sends no reply of its own. */
+  /** What the person sees when something is stopped and the server sends no reply of its own. */
   safeReply?: string;
   /**
-   * Streaming: `buffer` (default) holds the reply until it is checked, so a blocked reply is never shown and a
-   * blocked tool call never runs.
+   * Streaming: `buffer` (default) holds the reply until it is checked, so a stopped reply is never shown and a
+   * stopped tool call never runs.
    *
    * `audit-only` streams immediately and checks only at the end, to record what the policy says. Nothing is
-   * stopped or replaced: a blocked reply has already been shown, and **blocked tool calls run**. Use it only where
-   * that is acceptable. In audit-only mode, a check that can't run ends the stream with an `error` part unless
-   * `failOpen` is set (a setup problem, such as a missing or rejected key, ends it with an `error` part either way). (The user's message, tool results and tool definitions are still checked and enforced
-   * before the model, as in `buffer`.)
-   *
-   * `passthrough` is the old name for `audit-only`. It still works and warns once; it will be removed in a future
-   * major version.
+   * stopped or replaced: a stopped reply has already been shown, and **stopped tool calls run**. Use it only where
+   * that is acceptable. A check that can't be made ends the stream with an `error` part unless `failOpen` covers it.
+   * (The user's message, tool results and tool definitions are still checked and enforced before the model, as in
+   * `buffer`.)
    */
   streamMode?: StreamMode;
-  /** Check tool definitions (preview `TOOL_DEFINITIONS` phase) and withhold blocked tools. Default true. */
+  /** Check tool definitions (preview `TOOL_DEFINITIONS` phase) and leave out the tools the firewall withholds. Default true. */
   inspectToolDefinitions?: boolean;
   /** The name recorded as the tools' source. Default `ai-sdk`. */
   toolServer?: string;
+  /**
+   * Tools that need a verified person, by name. `gatedTools`, `sensitiveTools` and `toolTypes` can only add
+   * protection: when the policy has a setting for the tool, the policy's is used.
+   */
+  gatedTools?: readonly string[];
+  /** Tools that return sensitive records, by name. */
+  sensitiveTools?: readonly string[];
+  /** The kind of a tool, by name, for example `{ send_invoice: 'SEND_EMAIL' }`. */
+  toolTypes?: Readonly<Record<string, string>>;
   /**
    * Where tool-definition verdicts are remembered. Default: the cache shared with `autessaTools()`, so a
    * definition is checked once per API key and policy.
@@ -116,87 +108,41 @@ export interface AutessaFirewallOptions {
   toolDefinitionCache?: ToolDefinitionCache;
   /** Turn individual checks off. All are on by default. */
   checks?: { userInput?: boolean; toolResults?: boolean; toolCalls?: boolean; finalResponse?: boolean };
-  /** Called with every verdict, including DURESS (which is never shown to the user). */
+  /** Called with every verdict. */
   onVerdict?: (event: VerdictEvent) => void | Promise<void>;
   /**
-   * When Autessa can't answer a check (it is unreachable, times out, fails with a server error, or sends an answer
-   * that can't be read): `false` (default) fails the call, so nothing goes through unchecked; `true` continues
-   * without that check.
-   *
-   * A setup problem always fails the call, even with `true`: no API key, a key Autessa rejects, a key without the
-   * firewall permission, an account out of credit, or a request Autessa refuses. The error (`AuthError`,
-   * `PermissionError`, `BudgetError`, `ValidationError`) carries a hint that says what to fix.
+   * A check that can't be made fails the call, so nothing goes through unchecked. `true` continues without the check,
+   * but only when Autessa can't be reached, times out, is overloaded or fails. Every other error fails the call
+   * either way: a problem with the key, the account or the session id, a refused request, or an answer that isn't a
+   * verdict.
    */
   failOpen?: boolean;
   /**
    * Longest a single check may take, in milliseconds, retries included. Default: the client's own timeout
-   * (30 s per attempt). A check that runs out of time counts as a failure (see `failOpen`).
+   * (30 s per attempt). Running out of time counts as Autessa not answering (see `failOpen`).
    */
   timeout?: number;
   /**
-   * Lets the person answer an "Ask to verify" (CHALLENGE) on the user's message or on a tool call without the
-   * answer passing through the model. Show your own masked input and return what was typed (or `null` to cancel).
-   * The answer is sent to Autessa's verify endpoint only; it is never added to the prompt or reported to
-   * `onVerdict`. On a pass the request that was waiting runs (the model call, or the tool call). A wrong answer,
-   * a cancel, or a lock stops it as without a hook. Without this hook the person sees the challenge prompt and
-   * the turn stops, as before. The duress word looks like a pass, but the request that was waiting doesn't run: the
-   * tool's result (or, on the user's message, the reply) is {@link NOT_AVAILABLE}, and for the rest of the session
-   * that tool, and anything else the firewall asks to verify, gets the same answer without asking again.
+   * Lets the person verify when the firewall asks for it (CHALLENGE) on the user's message or on a tool call. Show
+   * your own masked input and return what was typed (or `null` to cancel). The answer is sent to Autessa's verify
+   * endpoint only; it is never added to the prompt or reported to `onVerdict`. When it passes, the step is checked
+   * again and the new verdict decides. Without this hook, or without a pass, the step is stopped.
    */
   onChallenge?: OnChallenge;
   /**
-   * Where the middleware remembers things per session between calls: which earlier user messages and tool results
-   * were stopped or masked, so they stay replaced on later calls; and a duress answer given at a challenge, for the
-   * rest of the session. One store holds both, under separate keys. Default: in memory, in this middleware instance
-   * (at most 1,000 sessions, the least recently used forgotten first). Pass a shared store to keep it across server
-   * instances, restarts and a middleware built per request. Either way the Autessa firewall itself also refuses every
-   * later verification step in the session after the duress word; the duress memory adds the local refusal on top.
+   * Where the middleware remembers, per session, which earlier user messages and tool results were stopped or masked,
+   * so they stay replaced on later calls. Default: in memory, in this middleware instance (at most 1,000 sessions, the
+   * least recently used forgotten first). Pass a shared store to keep it across server instances, restarts and a
+   * middleware built per request.
    */
   store?: SessionStore;
 }
 
-export const DEFAULT_SAFE_REPLY = "Sorry, I can't help with that request.";
+/** How many times in one step the model is asked again after its tool calls were stopped. */
+const MAX_ROUNDS = 3;
 
-/**
- * What the model gets as the tool's result when a tool call is stopped for `DURESS`: the same answer an Autessa agent
- * gives. No code and no reason, so nothing reveals the duress.
- */
-export const NOT_AVAILABLE = "That isn't available right now.";
-
-/**
- * An enforced `DURESS`: the person used their duress word. At a tool call the tool doesn't run, and at a tool result
- * the result is withheld; either way the model is told only {@link NOT_AVAILABLE}. Checked here rather than through
- * `stops()`, so it holds whichever `@autessa/firewall` is installed.
- */
-export function isEnforcedDuress(verdict: Pick<InspectResponse, 'action' | 'enforced'> | null | undefined): boolean {
-  return !!verdict && verdict.enforced !== false && verdict.action === 'DURESS';
-}
-
-/**
- * `stops()` with the phase passed explicitly. A newer `@autessa/firewall` uses the phase to decide DURESS (it stops at
- * TOOL_CALL and TOOL_RESULT); the vendored one takes only the verdict and ignores it. DURESS is handled here before
- * this is called, so both give the same answer.
- */
-const stopsAt = stops as (verdict: Pick<InspectResponse, 'action' | 'enforced'> | null | undefined, phase: Phase) => boolean;
-
-/** How many times in one step the model is asked again after being told a tool under duress isn't available. */
-const MAX_DURESS_ROUNDS = 3;
-
-/** How many guarded tools are remembered for one session (the oldest is forgotten first). */
-const MAX_GUARDED_TOOLS = 100;
-
-/** How a reply that stands in for the model's (a duress answer on the user's message) ends: like any other reply. */
-const STOPPED: LanguageModelV4FinishReason = { unified: 'stop', raw: 'autessa-firewall' };
-
-type ToolCallContent = Extract<LanguageModelV4Content, { type: 'tool-call' }>;
-
-/**
- * What a stopped user message becomes in the prompt on later calls, so the model never reads it. The same text the
- * LiveKit adapter uses.
- */
-export const REMOVED_PLACEHOLDER = '[message removed by the firewall]';
-
-const WITHHELD = 'This tool result was withheld by the Autessa firewall.';
+/** What a stopped user message becomes in the prompt on later calls, when the server sent no text for it. */
+export const REMOVED_PLACEHOLDER = FIREWALL_ACTION_TEXTS['messageRemoved']!;
 
 /**
  * The firewall's masked text (`redactedText`), to use in place of the original. Undefined when there is none, and in
@@ -208,10 +154,7 @@ export function redactedTextOf(verdict: Pick<InspectResponse, 'enforced' | 'reda
   return typeof text === 'string' && text.trim() ? text : undefined;
 }
 
-/**
- * How many sessions are remembered: by the default store, and for withheld tools (the least recently used, or
- * oldest, is forgotten first).
- */
+/** How many sessions are remembered: by the default store, and for withheld tools. */
 const MAX_SESSIONS = 1000;
 
 /**
@@ -220,13 +163,18 @@ const MAX_SESSIONS = 1000;
  */
 const MAX_REMEMBERED_PER_SESSION = 500;
 
+/** What to send the model instead of a user message. `stopped`: the whole message is replaced, files included. */
+interface UserRewrite {
+  text: string;
+  stopped?: boolean;
+}
+
 /**
- * What one session remembers: what to send the model instead of a user message that was stopped (REMOVED_PLACEHOLDER)
- * or masked (the redacted text), keyed by a hash of the message's text; and the same for tool results that were
- * withheld or masked, keyed by tool call id.
+ * What one session remembers: what to send the model instead of a user message that was stopped or masked, keyed by a
+ * hash of the message's text; and the same for tool results, keyed by tool call id.
  */
 interface SessionRewrites {
-  user: Map<string, string>;
+  user: Map<string, UserRewrite>;
   tool: Map<string, LanguageModelV4ToolResultOutput>;
 }
 
@@ -247,16 +195,45 @@ export const TOOL_WITHHELD_VERDICT: InspectResponse = Object.freeze({
   reasons: ['TOOL_WITHHELD'],
 }) as InspectResponse;
 
-interface CallState {
+/** One model call. */
+interface Turn {
   sessionId: string;
-  /** Set when the user input was blocked: the model is not called. */
+  /** The app gave the conversation id, so a later call can carry on in the same conversation. */
+  ownConversation: boolean;
+  /** Set when the user's message was stopped: the model is not called, and this is the reply. */
   shortCircuit?: string;
-  /** How the short-circuit reply ends. Default: content filter. */
-  finishReason?: LanguageModelV4FinishReason;
 }
 
-function textOf(parts: ReadonlyArray<{ type: string; text?: string }>): string {
-  return parts
+/** One check, before its conversation id is added. */
+type Step = Omit<InspectRequest, 'sessionId'>;
+
+/** What to do with a step, and the masked text to use when it goes ahead. */
+interface Outcome {
+  decision: FirewallDecision;
+  masked?: string;
+}
+
+const GO_AHEAD: FirewallDecision = { proceed: true, stopTurn: false, withheldTools: [] };
+
+type ToolCallContent = Extract<LanguageModelV4Content, { type: 'tool-call' }>;
+
+/** A tool call that doesn't run, and what the model gets as its result. */
+interface StoppedCall {
+  call: ToolCallContent;
+  result: string;
+}
+
+/** What the checks of the model's answer came to. */
+interface Screened {
+  stopped: StoppedCall[];
+  /** Show this instead of the model's text. */
+  text?: string;
+  /** The reply was stopped, not only masked. */
+  replyStopped: boolean;
+}
+
+function textOf(parts: ReadonlyArray<{ type: string }>): string {
+  return (parts as ReadonlyArray<{ type: string; text?: unknown }>)
     .filter((p) => p.type === 'text' && typeof p.text === 'string')
     .map((p) => p.text as string)
     .join('');
@@ -270,43 +247,42 @@ function parseJson(s: string): unknown {
   }
 }
 
+/** A tool call the AI SDK or the app runs. The provider has already run the others. */
+const isRunnable = (c: LanguageModelV4Content): c is ToolCallContent => c.type === 'tool-call' && !c.providerExecuted;
+
 /**
  * Autessa AI Application Firewall as AI SDK middleware. Works with any model provider.
  *
- *   const model = wrapLanguageModel({ model: anthropic('claude-sonnet-4-5'), middleware: autessaFirewall() });
+ *   const middleware = autessaFirewall({ sessionId: conversationId, subjectId: userId });
+ *   const model = wrapLanguageModel({ model: anthropic('claude-sonnet-4-5'), middleware });
  */
 export function autessaFirewall(options: AutessaFirewallOptions = {}): LanguageModelV4Middleware {
   const firewall =
     options.firewall ?? new Firewall(options.client ?? (options.apiKey ? { apiKey: options.apiKey } : undefined));
   const safeReply = options.safeReply ?? DEFAULT_SAFE_REPLY;
   const checks = { userInput: true, toolResults: true, toolCalls: true, finalResponse: true, ...(options.checks ?? {}) };
+  const checksDefinitions = options.inspectToolDefinitions !== false;
   const toolServer = options.toolServer ?? 'ai-sdk';
-  const streamMode = resolveStreamMode(options.streamMode);
-  const states = new WeakMap<object, CallState>();
+  const missingSession = resolveMissingSession(options.missingSession);
+  const turns = new WeakMap<object, Turn>();
   const definitionCache = options.toolDefinitionCache ?? sharedToolDefinitionCache;
   let scope: Promise<string> | undefined;
-  /**
-   * Tool calls stopped for DURESS in a step that also had calls allowed to run, keyed by session and each allowed
-   * call's id (ids alone can repeat across conversations). The next step's prompt (which carries the allowed calls'
-   * results) gets them back, answered with NOT_AVAILABLE.
-   */
-  const pendingDuress = new Map<string, ToolCallContent[]>();
-  const pendingKey = (sessionId: string, toolCallId: string) => `${sessionId}\u0000${toolCallId}`;
-  /**
-   * Sessions where the person gave their duress word at a challenge, with the tools those challenges guarded, under
-   * `autessa:duress:<sessionId>` as `{"tools":[...]}`. As in an Autessa agent, the rest of the session never asks
-   * again: anything the firewall asks to verify, and the guarded tools even when the firewall now allows them, get
-   * NOT_AVAILABLE.
-   */
-  const duressKey = (sessionId: string) => `autessa:duress:${sessionId}`;
+
+  /** Ids this middleware made for calls without a conversation id. Only these are read back from the prompt. */
+  const ownIds = new Set<string>();
 
   /**
-   * The one store for everything this middleware remembers per session: the duress memory above, and each session's
-   * {@link SessionRewrites} under `autessa:rewrites:<sessionId>`. Your app keeps its own history, so the stopped or
-   * unmasked text comes back on every later call; this is how it is swapped out. The default holds two keys per
-   * session, so it still remembers MAX_SESSIONS sessions.
+   * Calls stopped in a step whose other calls were allowed to run, by session and allowed call id. The steps after it
+   * get them back in the prompt, with their results.
    */
-  const store: SessionStore = options.store ?? new MemorySessionStore(2 * MAX_SESSIONS);
+  const stoppedBeside = new Map<string, StoppedCall[]>();
+  const besideKey = (turn: Turn, toolCallId: string) => `${turn.sessionId}\u0000${toolCallId}`;
+
+  /**
+   * Holds each session's {@link SessionRewrites} under `autessa:rewrites:<sessionId>`. Your app keeps its own history,
+   * so the stopped or unmasked text comes back on every later call; this is how it is swapped out.
+   */
+  const store: SessionStore = options.store ?? new MemorySessionStore(MAX_SESSIONS);
   const rewritesKey = (sessionId: string) => `autessa:rewrites:${sessionId}`;
 
   async function loadRewrites(sessionId: string): Promise<SessionRewrites> {
@@ -354,76 +330,86 @@ export function autessaFirewall(options: AutessaFirewallOptions = {}): LanguageM
     ...(options.profile ? { profile: options.profile } : {}),
   };
 
-  async function check(req: InspectRequest, extra: Partial<VerdictEvent> = {}): Promise<InspectResponse | undefined> {
+  /** Makes one check and reports its verdict. Undefined when Autessa couldn't answer and `failOpen` covers that. */
+  async function inspect(turn: Turn, step: Step): Promise<InspectResponse | undefined> {
+    const { sessionId } = turn;
     let verdict: InspectResponse;
     try {
-      verdict = await firewall.inspect({ ...base, ...req }, options.timeout ? { signal: AbortSignal.timeout(options.timeout) } : {});
+      verdict = await firewall.inspect({ ...base, ...step, sessionId }, options.timeout ? { signal: AbortSignal.timeout(options.timeout) } : {});
     } catch (err) {
-      // failOpen covers an Autessa that can't answer, never a setup problem such as a missing or rejected key.
-      if (options.failOpen && followsFailOpen(err)) return undefined;
+      if (options.failOpen && failModeApplies(err)) return undefined;
       throw err;
     }
-    if (req.phase === 'TOOL_DEFINITIONS') extra = { ...extra, blockedTools: [...withheldToolNames(verdict, req.tools ?? [])] };
-    await options.onVerdict?.({ phase: req.phase, sessionId: req.sessionId, verdict, ...extra });
+    await options.onVerdict?.({
+      phase: step.phase,
+      sessionId,
+      verdict,
+      ...(step.toolName ? { toolName: step.toolName } : {}),
+      ...(step.phase === 'TOOL_DEFINITIONS' ? { blockedTools: [...withheldToolNames(verdict, step.tools ?? [])] } : {}),
+    });
     return verdict;
   }
 
-  function replyFor(verdict: InspectResponse): string {
-    if (verdict.action === 'CHALLENGE' && verdict.challenge?.prompt) return verdict.challenge.prompt;
-    return safeReplyOf(verdict, safeReply);
-  }
-
   /**
-   * For an enforced CHALLENGE: `passed` when it was answered and verified through `onChallenge`, so the request may
-   * run; `duress` for the duress word, or for any challenge later in a session that had one (not asked again), so the
-   * request doesn't run and is answered NOT_AVAILABLE; else `failed`.
+   * What to do with a step, given its verdict. When the person is asked to verify and passes, the same step is checked
+   * again and only the new verdict counts.
    */
-  async function passChallenge(
-    verdict: InspectResponse,
-    event: { phase: 'USER_INPUT' | 'TOOL_CALL'; sessionId: string; toolName?: string },
-  ): Promise<ChallengeOutcome> {
-    const enforcedChallenge = verdict.action === 'CHALLENGE' && verdict.enforced !== false;
-    const outcome =
-      enforcedChallenge && (await duressTools(event.sessionId)) !== undefined
-        ? 'duress'
-        : await completeChallenge(firewall, options.onChallenge, { ...event, verdict }, {
-            ...(options.timeout ? { timeout: options.timeout } : {}),
-            ...(options.failOpen ? { failOpen: true } : {}),
-          });
-    if (outcome === 'duress') await rememberDuressSession(event.sessionId, event.toolName);
-    return outcome;
-  }
-
-  /** The tools guarded by a duress answer in this session, or `undefined` when the session had none. */
-  async function duressTools(sessionId: string): Promise<string[] | undefined> {
-    const raw = await store.get(duressKey(sessionId));
-    if (raw === undefined || raw === null) return undefined;
-    try {
-      const tools = (JSON.parse(raw) as { tools?: unknown }).tools;
-      return Array.isArray(tools) ? tools.filter((t): t is string => typeof t === 'string') : [];
-    } catch {
-      return []; // unreadable: still a session with a duress answer
+  async function settle(turn: Turn, step: Step, verdict: InspectResponse | undefined): Promise<Outcome> {
+    if (!verdict) return { decision: GO_AHEAD };
+    const { phase, toolName } = step;
+    const read = (v: InspectResponse, canVerify: boolean) =>
+      decide({ ...v, safeReply: safeReplyOf(v, safeReply) }, { phase, canVerify, canApprove: turn.ownConversation && phase === 'TOOL_CALL' });
+    const hook = options.onChallenge;
+    let decision = read(verdict, !!hook);
+    if (hook && decision.hold?.kind === 'VERIFY') {
+      const passed =
+        (phase === 'USER_INPUT' || phase === 'TOOL_CALL') &&
+        (await passesChallenge(
+          firewall,
+          hook,
+          { phase, sessionId: turn.sessionId, verdict, ...(toolName ? { toolName } : {}) },
+          () => (options.timeout ? AbortSignal.timeout(options.timeout) : undefined),
+        ));
+      // When the second check can't be made, the first verdict stands: passing alone never runs the step.
+      if (passed) verdict = (await inspect(turn, step)) ?? verdict;
+      decision = read(verdict, false);
     }
+    const masked = decision.proceed ? redactedTextOf(verdict) : undefined;
+    return { decision, ...(masked !== undefined ? { masked } : {}) };
   }
 
-  async function rememberDuressSession(sessionId: string, toolName?: string): Promise<void> {
-    const tools = (await duressTools(sessionId)) ?? [];
-    if (toolName && !tools.includes(toolName)) tools.push(toolName);
-    await store.set(duressKey(sessionId), JSON.stringify({ tools: tools.slice(-MAX_GUARDED_TOOLS) }));
+  /** The fields every check about a tool carries. */
+  function toolFields(name: string): Partial<Step> {
+    const toolType = options.toolTypes?.[name];
+    return {
+      toolName: name,
+      ...(checksDefinitions ? { toolServer } : {}),
+      ...(toolType ? { toolType } : {}),
+      ...(options.gatedTools?.includes(name) ? { toolGated: true } : {}),
+      ...(options.sensitiveTools?.includes(name) ? { toolDisclosure: { sensitive: true } } : {}),
+    };
   }
 
-  /** A tool a duress answer guarded earlier in this session: it never runs again in this session. */
-  async function guardedUnderDuress(sessionId: string, toolName: string): Promise<boolean> {
-    return (await duressTools(sessionId))?.includes(toolName) ?? false;
-  }
-
-  async function resolveSession(params: LanguageModelV4CallOptions): Promise<string> {
+  async function startTurn(params: LanguageModelV4CallOptions): Promise<Turn> {
     const fromOption = typeof options.sessionId === 'function' ? options.sessionId(params) : options.sessionId;
-    const fromCall = (params.providerOptions?.['autessa'] as { sessionId?: unknown } | undefined)?.sessionId;
-    return fromOption ?? (typeof fromCall === 'string' ? fromCall : undefined) ?? sessionFromPrompt(params.prompt) ?? (await randomUUID());
+    const given = fromOption || (params.providerOptions?.['autessa'] as { sessionId?: string } | undefined)?.sessionId;
+    if (given) return { sessionId: given, ownConversation: true };
+    // The steps of one call share an id, carried on the assistant's message parts. Those can come back from a browser,
+    // so only an id made here counts.
+    const earlier = missingSession === 'per_call' ? idsInPrompt(params.prompt).find((id) => ownIds.has(id)) : undefined;
+    const sessionId =
+      earlier ??
+      (await sessionWhenMissing(
+        missingSession,
+        'Pass sessionId: <your conversation id> to autessaFirewall(), or providerOptions: { autessa: { sessionId } } on the call.',
+      ));
+    ownIds.delete(sessionId);
+    ownIds.add(sessionId);
+    if (ownIds.size > MAX_SESSIONS) ownIds.delete(ownIds.values().next().value as string);
+    return { sessionId, ownConversation: false };
   }
 
-  async function screenTools(params: LanguageModelV4CallOptions, sessionId: string): Promise<LanguageModelV4CallOptions> {
+  async function screenTools(params: LanguageModelV4CallOptions, turn: Turn): Promise<LanguageModelV4CallOptions> {
     const fnTools = (params.tools ?? []).filter((t): t is LanguageModelV4FunctionTool => t.type === 'function');
     if (!fnTools.length) return params;
     const defs = fnTools.map((t) => ({
@@ -433,412 +419,293 @@ export function autessaFirewall(options: AutessaFirewallOptions = {}): LanguageM
       server: toolServer,
     }));
     scope ??= cacheScope(firewall.client, options.policyName);
-    const blocked = await screenDefinitions(definitionCache, await scope, defs, (unseen) =>
-      check({ sessionId, phase: 'TOOL_DEFINITIONS', tools: unseen as never }),
+    const withheld = await screenDefinitions(definitionCache, await scope, defs, (unseen) =>
+      inspect(turn, { phase: 'TOOL_DEFINITIONS', tools: unseen as never }),
     );
-    rememberWithheld(sessionId, defs.map((d) => d.name), blocked);
-    if (!blocked.size) return params;
-    const tools = (params.tools ?? []).filter((t) => !(t.type === 'function' && blocked!.has(t.name)));
+    rememberWithheld(turn.sessionId, defs.map((d) => d.name), withheld);
+    if (!withheld.size) return params;
+    const tools = (params.tools ?? []).filter((t) => !(t.type === 'function' && withheld.has(t.name)));
     const choice = params.toolChoice;
     const next: LanguageModelV4CallOptions = { ...params, tools };
-    if (choice && choice.type === 'tool' && blocked.has(choice.toolName)) next.toolChoice = { type: 'auto' };
+    if (choice && choice.type === 'tool' && withheld.has(choice.toolName)) next.toolChoice = { type: 'auto' };
     return next;
   }
 
-  async function precheck(params: LanguageModelV4CallOptions, allowRewrite: boolean): Promise<{ params: LanguageModelV4CallOptions; state: CallState }> {
-    const sessionId = await resolveSession(params);
-    const state: CallState = { sessionId };
-    let next = params;
-    if (allowRewrite && options.inspectToolDefinitions !== false) next = await screenTools(next, sessionId);
+  /** Everything checked before the model: the tool definitions, then the user's message or the tool results. */
+  async function precheck(params: LanguageModelV4CallOptions): Promise<{ params: LanguageModelV4CallOptions; turn: Turn }> {
+    const turn = await startTurn(params);
+    let next = checksDefinitions ? await screenTools(params, turn) : params;
     // Read once per call (only when needed) and written back once, so parallel tool results don't overwrite each other.
     let loaded: Promise<SessionRewrites> | undefined;
-    const rewrites = () => (loaded ??= loadRewrites(sessionId));
+    const rewrites = () => (loaded ??= loadRewrites(turn.sessionId));
     let dirty = false;
-    if (allowRewrite) next = await scrubHistory(next, rewrites);
+    next = await scrubHistory(next, rewrites);
 
-    let answered = new Set<string>();
-    if (allowRewrite) ({ params: next, answered } = answerPendingDuress(next, sessionId));
     const last = next.prompt[next.prompt.length - 1];
     if (last?.role === 'user' && checks.userInput) {
       const text = textOf(last.content);
       if (text.trim()) {
-        const v = await check({ sessionId, phase: 'USER_INPUT', text });
-        const key = await userKey(text);
+        const step: Step = { phase: 'USER_INPUT', text };
+        const { decision, masked } = await settle(turn, step, await inspect(turn, step));
+        const key = await sha256Hex(text);
         const { user } = await rewrites();
-        const stopped = v && stopsAt(v, 'USER_INPUT') ? v : undefined;
-        // An enforced CHALLENGE may be answered through onChallenge: on a pass the message goes through as it is.
-        const outcome = stopped ? await passChallenge(stopped, { phase: 'USER_INPUT', sessionId }) : undefined;
-        if (stopped && outcome !== 'passed') {
-          if (outcome === 'duress') {
-            // Looks like a pass, but the message isn't answered: the reply is only NOT_AVAILABLE.
-            state.shortCircuit = NOT_AVAILABLE;
-            state.finishReason = STOPPED;
-          } else {
-            state.shortCircuit = replyFor(stopped);
-          }
-          dirty = remember(user, key, REMOVED_PLACEHOLDER);
+        if (!decision.proceed) {
+          turn.shortCircuit = decision.reply ?? safeReply;
+          dirty = remember(user, key, { text: decision.tombstone ?? REMOVED_PLACEHOLDER, stopped: true });
+        } else if (masked !== undefined) {
+          dirty = remember(user, key, { text: masked });
+          next = { ...next, prompt: [...next.prompt.slice(0, -1), { ...last, content: withUserText(last.content, { text: masked }) }] };
         } else {
-          const masked = redactedTextOf(v);
-          if (masked !== undefined) {
-            dirty = remember(user, key, masked);
-            if (allowRewrite) next = { ...next, prompt: [...next.prompt.slice(0, -1), { ...last, content: withUserText(last.content, masked, false) }] };
-          } else {
-            dirty = user.delete(key); // went through as it is (for example after the person verified)
-          }
+          dirty = user.delete(key); // goes through as it is (for example after the person verified)
         }
       }
     } else if (last?.role === 'tool' && checks.toolResults) {
-      let changed = false;
       const content = await Promise.all(
         last.content.map(async (part) => {
-          if (part.type !== 'tool-result' || answered.has(part.toolCallId)) return part;
+          if (part.type !== 'tool-result') return part;
           const out = part.output;
           const result = out.type === 'text' || out.type === 'json' || out.type === 'error-text' || out.type === 'error-json' ? out.value : out;
-          const v = await check({ sessionId, phase: 'TOOL_RESULT', toolName: part.toolName, result: result as never }, { toolName: part.toolName });
-          let replacement: LanguageModelV4ToolResultOutput | undefined;
-          // DURESS at a tool result: the result is withheld and the model is told only NOT_AVAILABLE, as at a tool call.
-          if (isEnforcedDuress(v)) replacement = { type: 'text', value: NOT_AVAILABLE };
-          else if (stopsAt(v, 'TOOL_RESULT')) replacement = { type: 'text', value: WITHHELD };
-          else {
-            const masked = redactedTextOf(v);
-            if (masked !== undefined) replacement = { type: 'text', value: masked };
-          }
-          if (!replacement) return part;
-          if (remember((await rewrites()).tool, part.toolCallId, replacement)) dirty = true;
-          if (!allowRewrite) return part;
-          changed = true;
-          return { ...part, output: replacement };
+          const step: Step = { phase: 'TOOL_RESULT', ...toolFields(part.toolName), result: result as never };
+          const { decision, masked } = await settle(turn, step, await inspect(turn, step));
+          const value = decision.proceed ? masked : (decision.toolResult ?? FIREWALL_ACTION_TEXTS['resultRemoved']!);
+          if (value === undefined) return part;
+          const output: LanguageModelV4ToolResultOutput = { type: 'text', value };
+          dirty = remember((await rewrites()).tool, part.toolCallId, output);
+          return { ...part, output };
         }),
       );
-      if (changed) next = { ...next, prompt: [...next.prompt.slice(0, -1), { ...last, content }] };
+      if (dirty) next = { ...next, prompt: [...next.prompt.slice(0, -1), { ...last, content }] };
     }
-    if (dirty) await saveRewrites(sessionId, await rewrites());
-    return { params: next, state };
+    if (dirty) await saveRewrites(turn.sessionId, await rewrites());
+    return { params: { ...next, prompt: withStoppedBeside(next.prompt, turn) }, turn };
   }
 
-  /**
-   * Puts tool calls stopped for DURESS back into the prompt of the step after them, answered with NOT_AVAILABLE, so
-   * the model learns they aren't available. Returns the ids it answered (their results aren't checked: they're ours).
-   */
-  function answerPendingDuress(params: LanguageModelV4CallOptions, sessionId: string): { params: LanguageModelV4CallOptions; answered: Set<string> } {
-    const answered = new Set<string>();
-    const prompt = params.prompt;
-    const last = prompt[prompt.length - 1];
-    const prev = prompt[prompt.length - 2];
-    if (!pendingDuress.size || last?.role !== 'tool' || prev?.role !== 'assistant') return { params, answered };
-    const calls: ToolCallContent[] = [];
-    for (const part of prev.content) {
-      if (part.type !== 'tool-call') continue;
-      const held = pendingDuress.get(pendingKey(sessionId, part.toolCallId));
-      if (!held) continue;
-      for (const c of held) {
-        if (!answered.has(c.toolCallId)) calls.push(c);
-        answered.add(c.toolCallId);
-      }
-    }
-    if (!calls.length) return { params, answered };
-    const mine = pendingKey(sessionId, '');
-    for (const [key, held] of pendingDuress) if (key.startsWith(mine) && held.some((c) => answered.has(c.toolCallId))) pendingDuress.delete(key);
-    const assistant = { ...prev, content: [...prev.content, ...calls.map(toolCallPart)] };
-    const tool = { ...last, content: [...last.content, ...calls.map(notAvailableResult)] };
-    return { params: { ...params, prompt: [...prompt.slice(0, -2), assistant, tool] }, answered };
-  }
-
-  /** `idPrefix`: what the stream replay puts in front of these calls' ids, so the key matches the id the app sees. */
-  function rememberDuress(sessionId: string, kept: ReadonlyArray<LanguageModelV4Content>, duress: ToolCallContent[], idPrefix = ''): void {
-    for (const c of kept) if (c.type === 'tool-call') pendingDuress.set(pendingKey(sessionId, idPrefix + c.toolCallId), duress);
-    while (pendingDuress.size > 1000) pendingDuress.delete(pendingDuress.keys().next().value as string);
-  }
-
-  /**
-   * The prompt with earlier user messages and tool results that were stopped or masked swapped for what the model may
-   * see: REMOVED_PLACEHOLDER for a stopped message, the masked text for a masked one, the note for a withheld result.
-   * A stopped message is found by the safe reply after it (marked in its metadata, which the AI SDK copies into
-   * `response.messages`), and by what `store` remembers for the session.
-   */
-  async function scrubHistory(params: LanguageModelV4CallOptions, rewrites: () => Promise<SessionRewrites>): Promise<LanguageModelV4CallOptions> {
-    const prompt = params.prompt;
-    let changed = false;
-    const out: LanguageModelV4Prompt = [];
-    for (let i = 0; i < prompt.length; i++) {
-      const message = prompt[i]!;
-      const isLast = i === prompt.length - 1;
-      if (message.role === 'user' && !isLast) {
-        const text = textOf(message.content);
-        const stoppedHere = isStoppedReply(prompt[i + 1]);
-        const instead = stoppedHere ? REMOVED_PLACEHOLDER : text.trim() ? (await rewrites()).user.get(await userKey(text)) : undefined;
-        if (instead !== undefined && instead !== text) {
-          out.push({ ...message, content: withUserText(message.content, instead, instead === REMOVED_PLACEHOLDER) });
-          changed = true;
-          continue;
-        }
-      } else if (message.role === 'tool' && !isLast && (await rewrites()).tool.size) {
-        const { tool } = await rewrites();
-        let swapped = false;
-        const content = message.content.map((part) => {
-          if (part.type !== 'tool-result') return part;
-          const instead = tool.get(part.toolCallId);
-          if (!instead) return part;
-          swapped = true;
-          return { ...part, output: instead };
-        });
-        if (swapped) {
-          out.push({ ...message, content });
-          changed = true;
-          continue;
-        }
-      }
-      out.push(message);
-    }
-    return changed ? { ...params, prompt: out } : params;
-  }
-
-  /**
-   * Checks the model's output. Returns the content to keep and whether anything was replaced. `audit` (audit-only
-   * streaming) only records: the output is already shown, so no challenge is offered.
-   */
-  async function postcheck(
-    sessionId: string,
-    content: LanguageModelV4Content[],
-    audit = false,
-  ): Promise<{ blockedCalls: Set<string>; duressCalls: Set<string>; replaceText?: string; masked?: boolean }> {
-    const calls = content.filter((c): c is Extract<LanguageModelV4Content, { type: 'tool-call' }> => c.type === 'tool-call' && !c.providerExecuted);
-    const text = textOf(content as Array<{ type: string; text?: string }>);
-    const refused = calls.filter((c) => isWithheld(sessionId, c.toolName));
-    const toCheck = calls.filter((c) => !isWithheld(sessionId, c.toolName));
-    // A call to a tool withheld from the model in this session is refused here, without asking the server.
-    for (const c of refused) {
-      await options.onVerdict?.({ phase: 'TOOL_CALL', sessionId, verdict: structuredClone(TOOL_WITHHELD_VERDICT), toolName: c.toolName });
-    }
-    const [callVerdicts, textVerdict] = await Promise.all([
-      checks.toolCalls
-        ? Promise.all(
-            toCheck.map(async (c) => {
-              const args = parseJson(c.input);
-              const v = await check(
-                {
-                  sessionId,
-                  phase: 'TOOL_CALL',
-                  toolName: c.toolName,
-                  args: (typeof args === 'object' && args !== null ? args : { input: args }) as Record<string, unknown>,
-                },
-                { toolName: c.toolName },
-              );
-              // DURESS is checked first, whichever @autessa/firewall is installed: the tool doesn't run and the
-              // model is told only NOT_AVAILABLE.
-              if (isEnforcedDuress(v)) return { id: c.toolCallId, toolName: c.toolName, verdict: v, blocked: false, duress: true };
-              return { id: c.toolCallId, toolName: c.toolName, verdict: v, blocked: stopsAt(v, 'TOOL_CALL'), duress: false };
-            }),
-          )
-        : Promise.resolve([]),
-      checks.finalResponse && text.trim() ? check({ sessionId, phase: 'FINAL_RESPONSE', text }) : Promise.resolve(undefined),
-    ]);
-    // A challenged call runs once the person verifies through onChallenge. One at a time, so the app shows one input.
-    // The duress word looks like a pass, but the call takes the DURESS path: it doesn't run, the model gets
-    // NOT_AVAILABLE. A tool a duress answer guarded earlier in the session takes that path too.
-    if (!audit) {
-      for (const c of callVerdicts) {
-        if (c.duress) continue;
-        if (await guardedUnderDuress(sessionId, c.toolName)) {
-          c.blocked = false;
-          c.duress = true;
-          continue;
-        }
-        if (!c.blocked || !c.verdict) continue;
-        const outcome = await passChallenge(c.verdict, { phase: 'TOOL_CALL', sessionId, toolName: c.toolName });
-        if (outcome === 'passed') c.blocked = false;
-        else if (outcome === 'duress') {
-          c.blocked = false;
-          c.duress = true;
-        }
-      }
-    }
-    const blockedCalls = new Set([...refused.map((c) => c.toolCallId), ...callVerdicts.filter((v) => v.blocked).map((v) => v.id)]);
-    const duressCalls = new Set(callVerdicts.filter((v) => v.duress).map((v) => v.id));
-    const out: { blockedCalls: Set<string>; duressCalls: Set<string>; replaceText?: string; masked?: boolean } = { blockedCalls, duressCalls };
-    if (textVerdict && stopsAt(textVerdict, 'FINAL_RESPONSE')) out.replaceText = replyFor(textVerdict);
-    else {
-      // The reply with personal data masked: shown instead of the original, without ending the turn as filtered.
-      const masked = redactedTextOf(textVerdict);
-      if (masked !== undefined) Object.assign(out, { replaceText: masked, masked: true });
+  /** Puts calls stopped beside allowed ones back into the prompt, each with the result meant for the model. */
+  function withStoppedBeside(prompt: LanguageModelV4Prompt, turn: Turn): LanguageModelV4Prompt {
+    if (!stoppedBeside.size) return prompt;
+    const out = [...prompt];
+    for (let i = 0; i < out.length - 1; i++) {
+      const asked = out[i]!;
+      const answered = out[i + 1]!;
+      if (asked.role !== 'assistant' || answered.role !== 'tool') continue;
+      const held = new Set(asked.content.flatMap((p) => (p.type === 'tool-call' ? (stoppedBeside.get(besideKey(turn, p.toolCallId)) ?? []) : [])));
+      if (!held.size) continue;
+      const [calls, results] = asMessages([...held].map((h) => h.call), [...held]);
+      out[i] = { ...asked, content: [...asked.content, ...calls.content] };
+      out[i + 1] = { ...answered, content: [...answered.content, ...results.content] };
     }
     return out;
   }
 
-  function toolBlockedNote(names: string[]): string {
-    return `I wasn't allowed to run ${names.join(', ')}.`;
+  function rememberStoppedBeside(turn: Turn, kept: ReadonlyArray<LanguageModelV4Content>, stopped: StoppedCall[]): void {
+    for (const c of kept) if (isRunnable(c)) stoppedBeside.set(besideKey(turn, c.toolCallId), stopped);
+    while (stoppedBeside.size > MAX_SESSIONS) stoppedBeside.delete(stoppedBeside.keys().next().value as string);
+  }
+
+  /**
+   * The prompt with earlier user messages and tool results that were stopped or masked swapped for what the model may
+   * see. A stopped message is found by what `store` remembers for the session, and by the safe reply after it (marked
+   * in its metadata, which the AI SDK copies into `response.messages`).
+   */
+  async function scrubHistory(params: LanguageModelV4CallOptions, rewrites: () => Promise<SessionRewrites>): Promise<LanguageModelV4CallOptions> {
+    const { prompt } = params;
+    if (!prompt.slice(0, -1).some((m) => m.role === 'user' || m.role === 'tool')) return params;
+    const { user, tool } = await rewrites();
+    const out: LanguageModelV4Prompt = [];
+    for (const [i, message] of prompt.entries()) {
+      if (i < prompt.length - 1 && message.role === 'user') {
+        const known = user.get(await sha256Hex(textOf(message.content)));
+        const instead = isStoppedReply(prompt[i + 1]) && !known?.stopped ? { text: REMOVED_PLACEHOLDER, stopped: true } : known;
+        out.push(instead ? { ...message, content: withUserText(message.content, instead) } : message);
+      } else if (i < prompt.length - 1 && message.role === 'tool') {
+        const content = message.content.map((part) => {
+          const output = part.type === 'tool-result' ? tool.get(part.toolCallId) : undefined;
+          return output ? ({ ...part, output } as typeof part) : part;
+        });
+        out.push({ ...message, content });
+      } else out.push(message);
+    }
+    return { ...params, prompt: out };
+  }
+
+  function toolCallStep(c: ToolCallContent): Step {
+    const args = parseJson(c.input);
+    return {
+      phase: 'TOOL_CALL',
+      ...toolFields(c.toolName),
+      args: (typeof args === 'object' && args !== null ? args : { input: args }) as Record<string, unknown>,
+    };
+  }
+
+  /** A call to a tool withheld from the model in this session gets its verdict here, without asking the server. */
+  async function inspectCall(turn: Turn, step: Step): Promise<InspectResponse | undefined> {
+    const toolName = step.toolName!;
+    if (!isWithheld(turn.sessionId, toolName)) return checks.toolCalls ? inspect(turn, step) : undefined;
+    await options.onVerdict?.({ phase: 'TOOL_CALL', sessionId: turn.sessionId, verdict: structuredClone(TOOL_WITHHELD_VERDICT), toolName });
+    return TOOL_WITHHELD_VERDICT;
+  }
+
+  /** Makes every check on the model's answer, at once. */
+  async function inspectAnswer(turn: Turn, content: LanguageModelV4Content[]) {
+    const calls = content.filter(isRunnable).map((call) => ({ call, step: toolCallStep(call) }));
+    const text = textOf(content);
+    const reply: Step = { phase: 'FINAL_RESPONSE', text };
+    const [callVerdicts, replyVerdict] = await Promise.all([
+      Promise.all(calls.map(async (c) => ({ ...c, verdict: await inspectCall(turn, c.step) }))),
+      checks.finalResponse && text.trim() ? inspect(turn, reply) : undefined,
+    ]);
+    return { calls: callVerdicts, reply, replyVerdict };
+  }
+
+  async function postcheck(turn: Turn, content: LanguageModelV4Content[]): Promise<Screened> {
+    const { calls, reply, replyVerdict } = await inspectAnswer(turn, content);
+    const stopped: StoppedCall[] = [];
+    // One at a time, so the app shows one input when the person must verify.
+    for (const { call, step, verdict } of calls) {
+      const { decision } = await settle(turn, step, verdict);
+      if (!decision.proceed) stopped.push({ call, result: decision.toolResult ?? FIREWALL_ACTION_TEXTS['toolBlocked']! });
+    }
+    const { decision, masked } = await settle(turn, reply, replyVerdict);
+    const text = decision.proceed ? masked : (decision.reply ?? safeReply);
+    return { stopped, replyStopped: !decision.proceed, ...(text !== undefined ? { text } : {}) };
   }
 
   return {
     specificationVersion: 'v4',
 
     async transformParams({ params }) {
-      const { params: next, state } = await precheck(params, true);
-      states.set(next, state);
+      const { params: next, turn } = await precheck(params);
+      turns.set(next, turn);
       return next;
     },
 
     async wrapGenerate({ doGenerate, params, model }) {
-      const state = states.get(params) ?? (await precheck(params, false)).state;
-      if (state.shortCircuit !== undefined) return syntheticResult(state.shortCircuit, state.sessionId, state.finishReason);
+      const known = turns.get(params);
+      const { params: next, turn } = known ? { params, turn: known } : await precheck(params);
+      if (turn.shortCircuit !== undefined) return syntheticResult(turn.shortCircuit, turn);
 
-      const result = await screenGenerate(await doGenerate(), params, model, state.sessionId, 0);
-      return { ...result, content: result.content.map((c) => tagContent(c, state.sessionId)) };
+      const first = known ? await doGenerate() : await model.doGenerate(next);
+      const result = await screenGenerate(first, next, model, turn);
+      return { ...result, content: result.content.map((c) => tag(c, turn)) };
     },
 
     async wrapStream({ doStream, params, model }) {
-      const state = states.get(params) ?? (await precheck(params, false)).state;
-      if (state.shortCircuit !== undefined) return syntheticStream(state.shortCircuit, state.sessionId, state.finishReason);
+      const known = turns.get(params);
+      const { params: next, turn } = known ? { params, turn: known } : await precheck(params);
+      if (turn.shortCircuit !== undefined) return syntheticStream(turn.shortCircuit, turn);
 
-      const upstream = await doStream();
-      if (streamMode === 'audit-only') {
-        return { ...upstream, stream: upstream.stream.pipeThrough(auditTransform(state.sessionId)) };
-      }
+      const upstream = known ? await doStream() : await model.doStream(next);
+      if (options.streamMode === 'audit-only') return { ...upstream, stream: upstream.stream.pipeThrough(auditTransform(turn)) };
 
-      // Buffer mode: read everything, check it, then replay (replacing what was blocked).
-      const parts = await screenStream(await readAll(upstream.stream), params, model, state.sessionId, 0);
-      return { ...upstream, stream: arrayStream(parts.map((p) => tagPart(p, state.sessionId))) };
+      // Buffer mode: read everything, check it, then replay (replacing what was stopped).
+      const parts = await screenStream(await readAll(upstream.stream), next, model, turn);
+      return { ...upstream, stream: arrayStream(parts.map((p) => tag(p, turn))) };
     },
   };
 
   /**
-   * One generate step, checked: blocked tool calls are removed (with a note), a stopped reply is replaced, and tool
-   * calls under DURESS don't run. When nothing else is left to run, the model is asked again right away with each
-   * DURESS call answered NOT_AVAILABLE, and its answer is this step's answer.
+   * One generate step, checked: stopped tool calls don't run and a stopped or masked reply is replaced. When no other
+   * call is left to run, the model is asked again right away with the stopped calls' results, and its answer is this
+   * step's answer. Otherwise the next step's prompt carries them.
    */
   async function screenGenerate(
     result: LanguageModelV4GenerateResult,
     params: LanguageModelV4CallOptions,
     model: LanguageModelV4,
-    sessionId: string,
-    round: number,
+    turn: Turn,
+    round = 0,
   ): Promise<LanguageModelV4GenerateResult> {
-    const { blockedCalls, duressCalls, replaceText, masked } = await postcheck(sessionId, result.content);
-    if (!blockedCalls.size && !duressCalls.size && replaceText === undefined) return result;
+    const screened = await postcheck(turn, result.content);
+    const { stopped, text, replyStopped } = screened;
+    if (!stopped.length && text === undefined) return result;
 
-    const duress: ToolCallContent[] = [];
-    const blockedNames: string[] = [];
+    const stoppedIds = new Set(stopped.map((s) => s.call.toolCallId));
+    const askAgain = needsAnotherAnswer(screened, result.content, round);
     const content: LanguageModelV4Content[] = [];
-    let textPlaced = false;
+    let placed = false;
     for (const c of result.content) {
-      if (c.type === 'tool-call' && duressCalls.has(c.toolCallId)) {
-        duress.push(c);
-        continue;
-      }
-      if (c.type === 'tool-call' && blockedCalls.has(c.toolCallId)) {
-        blockedNames.push(c.toolName);
-        continue;
-      }
-      if (replaceText !== undefined && c.type === 'reasoning') continue; // the reasoning behind a replaced reply is not shown either
-      if (c.type === 'text' && replaceText !== undefined) {
-        if (!textPlaced) content.push({ type: 'text', text: replaceText });
-        textPlaced = true;
-        continue;
-      }
-      content.push(c);
+      if (c.type === 'tool-call' && stoppedIds.has(c.toolCallId)) continue;
+      if (c.type === 'text' && text !== undefined && !placed) {
+        content.push({ type: 'text', text });
+        placed = true;
+      } else if (!isReplaced(c.type, screened, askAgain)) content.push(c);
     }
-    if (blockedNames.length) content.push({ type: 'text', text: toolBlockedNote(blockedNames) });
-    const stillCalls = content.some((c) => c.type === 'tool-call');
-    let finishReason = result.finishReason;
-    if (replaceText !== undefined && !masked) finishReason = FILTERED;
-    else if (result.finishReason.unified === 'tool-calls' && !stillCalls) finishReason = { unified: 'stop', raw: 'autessa-firewall' };
-    const out: LanguageModelV4GenerateResult = { ...result, content, finishReason };
-    if (!duress.length) return out;
-    if (stillCalls) {
-      rememberDuress(sessionId, content, duress);
-      return out;
+    if (askAgain) {
+      const next = withResults(params, result.content, screened);
+      const inner = await screenGenerate(await model.doGenerate(next), next, model, turn, round + 1);
+      return { ...inner, content: [...content, ...inner.content], usage: addUsage(result.usage, inner.usage) };
     }
-    if (replaceText !== undefined || round >= MAX_DURESS_ROUNDS) return out;
-    const next = withNotAvailable(params, duress);
-    const inner = await screenGenerate(await model.doGenerate(next), next, model, sessionId, round + 1);
-    return { ...inner, content: [...content, ...inner.content], usage: addUsage(result.usage, inner.usage) };
+    const runs = content.some(isRunnable);
+    if (runs) rememberStoppedBeside(turn, content, stopped);
+    else if (!textOf(content).trim()) content.push({ type: 'text', text: safeReply });
+    const out: LanguageModelV4GenerateResult = { ...result, content, finishReason: finishReasonOf(result.finishReason, runs, replyStopped) };
+    if (text !== undefined && result.response) {
+      const { body: _original, ...response } = result.response; // the provider's own copy of the reply
+      out.response = response;
+    }
+    return out;
   }
 
-  /**
-   * The stream version of {@link screenGenerate}: the parts to replay. `idPrefix` is what the replay puts in front of
-   * this round's part ids (empty for the first answer).
-   */
+  /** The stream version of {@link screenGenerate}: the parts to replay. */
   async function screenStream(
     parts: LanguageModelV4StreamPart[],
     params: LanguageModelV4CallOptions,
     model: LanguageModelV4,
-    sessionId: string,
-    round: number,
-    idPrefix = '',
+    turn: Turn,
+    round = 0,
   ): Promise<LanguageModelV4StreamPart[]> {
     const content = collectContent(parts);
-    const { blockedCalls, duressCalls, replaceText, masked } = await postcheck(sessionId, content);
-    if (!blockedCalls.size && !duressCalls.size && replaceText === undefined) return parts;
+    const screened = await postcheck(turn, content);
+    const { stopped, text, replyStopped } = screened;
+    if (!stopped.length && text === undefined) return parts;
 
-    const callIds = new Set([...blockedCalls, ...duressCalls]);
-    const blockedNames = content
-      .filter((c): c is ToolCallContent => c.type === 'tool-call' && blockedCalls.has(c.toolCallId))
-      .map((c) => c.toolName);
-    const duress = content.filter((c): c is ToolCallContent => c.type === 'tool-call' && duressCalls.has(c.toolCallId));
+    const stoppedIds = new Set(stopped.map((s) => s.call.toolCallId));
+    const askAgain = needsAnotherAnswer(screened, content, round);
+    const runs = content.some((c) => isRunnable(c) && !stoppedIds.has(c.toolCallId));
     const out: LanguageModelV4StreamPart[] = [];
-    let textPlaced = false;
-    const stillCalls = content.some((c) => c.type === 'tool-call' && !callIds.has(c.toolCallId));
+    let placed = false;
     for (const p of parts) {
-      if ((p.type === 'tool-input-start' || p.type === 'tool-input-delta' || p.type === 'tool-input-end') && callIds.has(p.id)) continue;
-      if (p.type === 'tool-call' && callIds.has(p.toolCallId)) continue;
-      if (replaceText !== undefined && (p.type === 'reasoning-start' || p.type === 'reasoning-delta' || p.type === 'reasoning-end')) continue;
-      if (replaceText !== undefined && (p.type === 'text-start' || p.type === 'text-delta' || p.type === 'text-end')) {
-        if (!textPlaced && p.type === 'text-start') {
-          out.push(...textParts(masked ? 'autessa-masked-reply' : 'autessa-safe-reply', replaceText));
-          textPlaced = true;
-        }
-        continue;
-      }
-      if (p.type === 'finish') {
-        if (blockedNames.length) out.push(...textParts('autessa-tool-note', toolBlockedNote(blockedNames)));
-        let finishReason = p.finishReason;
-        if (replaceText !== undefined && !masked) finishReason = FILTERED;
-        else if (p.finishReason.unified === 'tool-calls' && !stillCalls) finishReason = { unified: 'stop', raw: 'autessa-firewall' };
-        out.push({ ...p, finishReason });
-        continue;
-      }
-      out.push(p);
+      if ((p.type === 'tool-input-start' || p.type === 'tool-input-delta' || p.type === 'tool-input-end') && stoppedIds.has(p.id)) continue;
+      if (p.type === 'tool-call' && stoppedIds.has(p.toolCallId)) continue;
+      if (text !== undefined && !placed && p.type.startsWith('text-')) {
+        out.push(...textParts(replyStopped ? 'autessa-safe-reply' : 'autessa-masked-reply', text));
+        placed = true;
+      } else if (p.type === 'finish') {
+        if (!askAgain && !runs && !textOf(content).trim()) out.push(...textParts('autessa-safe-reply', safeReply));
+        out.push({ ...p, finishReason: finishReasonOf(p.finishReason, runs, replyStopped) });
+      } else if (!isReplaced(p.type, screened, askAgain)) out.push(p);
     }
-    if (!duress.length) return out;
-    if (stillCalls) {
-      rememberDuress(sessionId, content, duress, idPrefix);
+    if (!askAgain) {
+      if (runs) rememberStoppedBeside(turn, content.filter((c) => isRunnable(c) && !stoppedIds.has(c.toolCallId)), stopped);
       return out;
     }
-    if (replaceText !== undefined || round >= MAX_DURESS_ROUNDS) return out;
-    const next = withNotAvailable(params, duress);
-    const upstream = await model.doStream(next);
-    const prefix = `autessa-${round + 1}-`;
-    const inner = await screenStream(await readAll(upstream.stream), next, model, sessionId, round + 1, idPrefix + prefix);
-    const firstFinish = out.find((p): p is Extract<LanguageModelV4StreamPart, { type: 'finish' }> => p.type === 'finish');
+    const next = withResults(params, content, screened);
+    const again = await model.doStream(next);
+    const inner = await screenStream(await readAll(again.stream), next, model, turn, round + 1);
+    const finished = out.find((p) => p.type === 'finish');
     const tail = inner
       .filter((p) => p.type !== 'stream-start')
       .map((p): LanguageModelV4StreamPart => {
-        if (p.type === 'finish') return firstFinish ? { ...p, usage: addUsage(firstFinish.usage, p.usage) } : p;
-        // Part ids only need to be unique within the reply; keep the second answer's apart from the first's. A tool
-        // call's id is renamed the same way everywhere it appears (`tool-input-*` ids and `toolCallId`), so the
-        // streamed input and the call still match.
-        let q: LanguageModelV4StreamPart = p;
-        if ('id' in q && typeof q.id === 'string') q = { ...q, id: prefix + q.id } as LanguageModelV4StreamPart;
-        if ('toolCallId' in q && typeof q.toolCallId === 'string') q = { ...q, toolCallId: prefix + q.toolCallId } as LanguageModelV4StreamPart;
-        return q;
+        if (p.type === 'finish') return finished ? { ...p, usage: addUsage(finished.usage, p.usage) } : p;
+        // Text and reasoning ids are only unique within one answer, so keep the second answer's apart.
+        return /^(text|reasoning)-/.test(p.type) ? ({ ...p, id: `autessa-${(p as { id: string }).id}` } as LanguageModelV4StreamPart) : p;
       });
     return [...out.filter((p) => p.type !== 'finish'), ...tail];
   }
 
-  function auditTransform(sessionId: string): TransformStream<LanguageModelV4StreamPart, LanguageModelV4StreamPart> {
+  /** Records what the policy says about an answer that is already shown. */
+  function auditTransform(turn: Turn): TransformStream<LanguageModelV4StreamPart, LanguageModelV4StreamPart> {
     const seen: LanguageModelV4StreamPart[] = [];
     return new TransformStream({
       transform(part, controller) {
         seen.push(part);
-        controller.enqueue(tagPart(part, sessionId));
+        controller.enqueue(tag(part, turn));
       },
       async flush(controller) {
         try {
-          await postcheck(sessionId, collectContent(seen), true);
+          await inspectAnswer(turn, collectContent(seen));
         } catch (err) {
-          // The reply has already been shown: report that the check could not run instead of passing silently.
-          // With failOpen, check() returns undefined for an unreachable Autessa, so this is reached fail-closed, or
-          // for a setup problem (a missing or rejected key, for example), which failOpen never hides.
+          // The reply has already been shown: report that the check could not be made instead of passing silently.
           controller.enqueue({ type: 'error', error: err });
         }
       },
@@ -846,28 +713,56 @@ export function autessaFirewall(options: AutessaFirewallOptions = {}): LanguageM
   }
 }
 
-/** The prompt part for a tool call the model made (its JSON input parsed, its provider metadata kept). */
-function toolCallPart(c: ToolCallContent): LanguageModelV4ToolCallPart {
-  return {
-    type: 'tool-call',
-    toolCallId: c.toolCallId,
-    toolName: c.toolName,
-    input: parseJson(c.input),
-    ...(c.providerMetadata ? { providerOptions: c.providerMetadata } : {}),
-  };
+/** True when the model should hear what happened to its calls: all were stopped, and the reply wasn't. */
+function needsAnotherAnswer({ stopped, replyStopped }: Screened, content: ReadonlyArray<LanguageModelV4Content>, round: number): boolean {
+  return stopped.length > 0 && !replyStopped && round < MAX_ROUNDS && content.filter(isRunnable).length === stopped.length;
 }
 
-/** The tool result the model gets for a call stopped for DURESS: only NOT_AVAILABLE. */
-function notAvailableResult(c: ToolCallContent): LanguageModelV4ToolResultPart {
-  return { type: 'tool-result', toolCallId: c.toolCallId, toolName: c.toolName, output: { type: 'text', value: NOT_AVAILABLE } };
+/**
+ * Whether a part of the model's answer is left out because the text it belongs to was replaced: the text itself, its
+ * reasoning and sources, and the provider's raw copy. Reasoning also goes when the model is asked again, because a
+ * provider can refuse reasoning without the calls it led to.
+ */
+function isReplaced(type: string, { text, replyStopped }: Screened, askAgain: boolean): boolean {
+  if (askAgain && type.startsWith('reasoning')) return true;
+  if (text === undefined) return false;
+  return /^(text|reasoning|source|custom|raw)/.test(type) || (replyStopped && type === 'file');
 }
 
-/** `params` with the DURESS calls added to the prompt as the model's own calls, each answered NOT_AVAILABLE. */
-function withNotAvailable(params: LanguageModelV4CallOptions, calls: ToolCallContent[]): LanguageModelV4CallOptions {
-  return {
-    ...params,
-    prompt: [...params.prompt, { role: 'assistant', content: calls.map(toolCallPart) }, { role: 'tool', content: calls.map(notAvailableResult) }],
-  };
+/** `runs`: a tool call is left to run. */
+function finishReasonOf(original: LanguageModelV4FinishReason, runs: boolean, replyStopped: boolean): LanguageModelV4FinishReason {
+  if (replyStopped) return FILTERED;
+  return original.unified === 'tool-calls' && !runs ? { unified: 'stop', raw: 'autessa-firewall' } : original;
+}
+
+type AssistantMessage = Extract<LanguageModelV4Message, { role: 'assistant' }>;
+type ToolMessage = Extract<LanguageModelV4Message, { role: 'tool' }>;
+
+/** The model's own parts, and the results of its stopped calls, as the two messages of a tool step. */
+function asMessages(parts: ReadonlyArray<LanguageModelV4Content>, stopped: ReadonlyArray<StoppedCall>): [AssistantMessage, ToolMessage] {
+  const asked: AssistantMessage['content'] = [];
+  for (const c of parts) {
+    const meta = 'providerMetadata' in c && c.providerMetadata ? { providerOptions: c.providerMetadata } : {};
+    if (c.type === 'reasoning' || (c.type === 'text' && c.text.trim())) asked.push({ type: c.type, text: c.text, ...meta });
+    else if (isRunnable(c)) asked.push({ type: 'tool-call', toolCallId: c.toolCallId, toolName: c.toolName, input: parseJson(c.input), ...meta });
+  }
+  const results: ToolMessage['content'] = stopped.map(({ call, result }) => ({
+    type: 'tool-result',
+    toolCallId: call.toolCallId,
+    toolName: call.toolName,
+    output: { type: 'text', value: result },
+  }));
+  return [
+    { role: 'assistant', content: asked },
+    { role: 'tool', content: results },
+  ];
+}
+
+/** `params` for asking the model again after all its calls were stopped. It may answer in text even if a call was forced. */
+function withResults(params: LanguageModelV4CallOptions, content: ReadonlyArray<LanguageModelV4Content>, { stopped, text }: Screened): LanguageModelV4CallOptions {
+  const parts = text === undefined ? content : content.filter((c) => c.type !== 'text'); // masked: leave the original out
+  const forced = params.toolChoice?.type === 'required' || params.toolChoice?.type === 'tool';
+  return { ...params, prompt: [...params.prompt, ...asMessages(parts, stopped)], ...(forced ? { toolChoice: { type: 'auto' } } : {}) };
 }
 
 const sum = (a: number | undefined, b: number | undefined): number | undefined => (a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0));
@@ -899,25 +794,33 @@ async function readAll<T>(stream: ReadableStream<T>): Promise<T[]> {
   }
 }
 
-/** Rebuilds generate-style content (text and tool calls) from stream parts. */
+/** Rebuilds generate-style content (text, reasoning and tool calls) from stream parts. */
 export function collectContent(parts: ReadonlyArray<LanguageModelV4StreamPart>): LanguageModelV4Content[] {
   const out: LanguageModelV4Content[] = [];
-  const texts = new Map<string, { type: 'text'; text: string }>();
+  type Block = Extract<LanguageModelV4Content, { type: 'text' | 'reasoning' }>;
+  const blocks = new Map<string, Block>();
   for (const p of parts) {
-    if (p.type === 'text-start') {
-      const t = { type: 'text' as const, text: '' };
-      texts.set(p.id, t);
-      out.push(t);
-    } else if (p.type === 'text-delta') {
-      let t = texts.get(p.id);
-      if (!t) {
-        t = { type: 'text', text: '' };
-        texts.set(p.id, t);
-        out.push(t);
+    switch (p.type) {
+      case 'tool-call':
+        out.push(p);
+        break;
+      case 'text-start':
+      case 'text-delta':
+      case 'text-end':
+      case 'reasoning-start':
+      case 'reasoning-delta':
+      case 'reasoning-end': {
+        const type = p.type.startsWith('text') ? 'text' : 'reasoning';
+        const key = `${type}:${p.id}`;
+        const open = p.type.endsWith('-start') ? undefined : blocks.get(key);
+        const block: Block = open ?? { type, text: '' };
+        if (!open) {
+          blocks.set(key, block);
+          out.push(block);
+        }
+        if ('delta' in p) block.text += p.delta;
+        if (p.providerMetadata) block.providerMetadata = p.providerMetadata;
       }
-      t.text += p.delta;
-    } else if (p.type === 'tool-call') {
-      out.push(p);
     }
   }
   return out;
@@ -940,17 +843,23 @@ function arrayStream<T>(items: T[]): ReadableStream<T> {
   });
 }
 
-function syntheticResult(text: string, sessionId: string, finishReason = FILTERED): LanguageModelV4GenerateResult {
-  return { content: [markStopped(tagContent({ type: 'text', text }, sessionId))], finishReason, usage: ZERO_USAGE, warnings: [] };
+function syntheticResult(text: string, turn: Turn): LanguageModelV4GenerateResult {
+  return { content: [markStopped(tag({ type: 'text', text }, turn))], finishReason: FILTERED, usage: ZERO_USAGE, warnings: [] };
 }
 
-function syntheticStream(text: string, sessionId: string, finishReason = FILTERED): LanguageModelV4StreamResult {
+function syntheticStream(text: string, turn: Turn): LanguageModelV4StreamResult {
   const parts: LanguageModelV4StreamPart[] = [
     { type: 'stream-start', warnings: [] },
     ...textParts('autessa-safe-reply', text),
-    { type: 'finish', usage: ZERO_USAGE, finishReason },
+    { type: 'finish', usage: ZERO_USAGE, finishReason: FILTERED },
   ];
-  return { stream: arrayStream(parts.map((p) => markStopped(tagPart(p, sessionId)))) };
+  return { stream: arrayStream(parts.map((p) => markStopped(tag(p, turn)))) };
+}
+
+/** Adds to a part's `providerMetadata.autessa`. Providers ignore that namespace. */
+function annotate<T extends { type: string }>(part: T, fields: Record<string, unknown>): T {
+  const meta = (part as { providerMetadata?: Record<string, Record<string, unknown>> }).providerMetadata ?? {};
+  return { ...part, providerMetadata: { ...meta, autessa: { ...(meta['autessa'] ?? {}), ...fields } } };
 }
 
 /**
@@ -958,11 +867,8 @@ function syntheticStream(text: string, sessionId: string, finishReason = FILTERE
  * copies it into `response.messages`, so on a later call the message just before that reply is known to be the
  * stopped one, even in another process.
  */
-function markStopped<T>(part: T): T {
-  const p = part as WithMetadata & { type?: string };
-  if (p.type !== 'text' && p.type !== 'text-start' && p.type !== 'text-end') return part;
-  const meta = p.providerMetadata ?? {};
-  return { ...p, providerMetadata: { ...meta, autessa: { ...(meta['autessa'] ?? {}), inputStopped: true } } } as T;
+function markStopped<T extends { type: string }>(part: T): T {
+  return /^text(-start|-end)?$/.test(part.type) ? annotate(part, { inputStopped: true }) : part;
 }
 
 /** True for an assistant message that is the safe reply to a stopped user message. */
@@ -973,9 +879,9 @@ function isStoppedReply(message: LanguageModelV4Prompt[number] | undefined): boo
 
 type UserContent = Extract<LanguageModelV4Prompt[number], { role: 'user' }>['content'];
 
-/** User content with its text replaced. Files are kept unless `textOnly`. */
-function withUserText(content: UserContent, text: string, textOnly: boolean): UserContent {
-  if (textOnly) return [{ type: 'text', text }];
+/** User content with its text replaced. Files are kept unless the message was stopped. */
+function withUserText(content: UserContent, { text, stopped }: UserRewrite): UserContent {
+  if (stopped) return [{ type: 'text', text }];
   const out: UserContent = [];
   let placed = false;
   for (const part of content) {
@@ -986,12 +892,7 @@ function withUserText(content: UserContent, text: string, textOnly: boolean): Us
     }
     out.push(part);
   }
-  if (!placed) out.unshift({ type: 'text', text });
   return out;
-}
-
-async function userKey(text: string): Promise<string> {
-  return sha256Hex(text);
 }
 
 /** Adds one entry to a session's list, forgetting its oldest past the per-session cap. Returns true (changed). */
@@ -1002,37 +903,21 @@ function remember<V>(map: Map<string, V>, key: string, value: V): true {
   return true;
 }
 
+/** The ids {@link tag} put on the assistant's earlier messages, newest first. Anyone who sends the history can set them. */
+function idsInPrompt(prompt: LanguageModelV4Prompt): string[] {
+  return prompt
+    .flatMap((m) => (m.role === 'assistant' ? m.content : []))
+    .map((part) => (part.providerOptions?.['autessa'] as { sessionId?: unknown } | undefined)?.sessionId)
+    .filter((id): id is string => typeof id === 'string')
+    .reverse();
+}
+
+const TAGGED = new Set(['text', 'reasoning', 'tool-call', 'text-start', 'text-end', 'reasoning-start', 'reasoning-end']);
+
 /**
- * The session id rides on the assistant's own message parts as `providerMetadata.autessa.sessionId`. The AI SDK
- * copies part metadata into the response messages (as `providerOptions`), so the next step of the same call, and
- * any later turn that sends those messages back, finds it in the prompt. Providers ignore the `autessa` namespace.
+ * Without a conversation id, puts the id made for this call on the assistant's message parts. The AI SDK copies part
+ * metadata into the next step's prompt, so the steps of one call share it.
  */
-function sessionFromPrompt(prompt: LanguageModelV4Prompt): string | undefined {
-  for (let i = prompt.length - 1; i >= 0; i--) {
-    const message = prompt[i]!;
-    if (message.role !== 'assistant') continue;
-    for (const part of message.content) {
-      const id = (part.providerOptions?.['autessa'] as { sessionId?: unknown } | undefined)?.sessionId;
-      if (typeof id === 'string' && id) return id;
-    }
-  }
-  return undefined;
-}
-
-type WithMetadata = { providerMetadata?: Record<string, Record<string, unknown>> };
-
-function withSession<T extends WithMetadata>(part: T, sessionId: string): T {
-  const meta = part.providerMetadata ?? {};
-  return { ...part, providerMetadata: { ...meta, autessa: { ...(meta['autessa'] ?? {}), sessionId } } };
-}
-
-const TAGGED_CONTENT = new Set(['text', 'reasoning', 'tool-call']);
-const TAGGED_PARTS = new Set(['text-start', 'text-end', 'reasoning-start', 'reasoning-end', 'tool-call']);
-
-function tagContent(c: LanguageModelV4Content, sessionId: string): LanguageModelV4Content {
-  return TAGGED_CONTENT.has(c.type) ? (withSession(c as WithMetadata, sessionId) as LanguageModelV4Content) : c;
-}
-
-function tagPart(p: LanguageModelV4StreamPart, sessionId: string): LanguageModelV4StreamPart {
-  return TAGGED_PARTS.has(p.type) ? (withSession(p as WithMetadata, sessionId) as LanguageModelV4StreamPart) : p;
+function tag<T extends { type: string }>(part: T, turn: Turn): T {
+  return turn.ownConversation || !TAGGED.has(part.type) ? part : annotate(part, { sessionId: turn.sessionId });
 }

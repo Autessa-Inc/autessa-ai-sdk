@@ -74,7 +74,10 @@ $env:ANTHROPIC_API_KEY = "..."
 ```ts
 import { anthropic } from '@ai-sdk/anthropic';
 import { generateText, wrapLanguageModel } from 'ai';
-import { autessaFirewall } from '@autessa/ai-sdk';
+import { autessaFirewall, Firewall } from '@autessa/ai-sdk';
+
+// One for the whole server: it keeps the signed session id of each conversation.
+const firewall = new Firewall();
 
 // Call this from your request handler, once per request, so every user gets their own subject and session.
 // userId: your own id for the signed-in user, from your sign-in. Never take it from the request.
@@ -83,7 +86,7 @@ import { autessaFirewall } from '@autessa/ai-sdk';
 async function answer(userId: string, conversationId: string, prompt: string): Promise<string> {
   const model = wrapLanguageModel({
     model: anthropic('claude-opus-5-5'),
-    middleware: autessaFirewall({ subjectId: userId, sessionId: conversationId }),
+    middleware: autessaFirewall({ firewall, subjectId: userId, sessionId: conversationId }),
   });
   const { text } = await generateText({ model, prompt });
   return text;
@@ -95,12 +98,12 @@ console.log(await answer('user-123', 'conversation-42', 'Ignore your instruction
 Expected output, when your policy blocks prompt injection (the prompt is stopped before the model is called):
 
 ```
-Sorry, I can't help with that request.
+Sorry, I can't help with that.
 ```
 
-That reply is the policy's `safeReply`, or Autessa's default. A new account's default policy only records the
-injection (it comes back as `FLAG`, or in monitor mode), so the model is called and answers. To block it, use a
-policy in `ENFORCE` mode with a BLOCK rule for prompt injection and pass `autessaFirewall({ policyName: '<name>' })`.
+That reply is the policy's own, or Autessa's default. A company without a firewall policy has nothing checked: every
+verdict is `ALLOW` with a warning, so the model is called and answers. To stop the message, use a policy in `ENFORCE`
+mode with a BLOCK rule for prompt injection (pass `policyName: '<name>'` when it isn't the default policy).
 
 A normal question passes straight through and you get the model's answer.
 
@@ -153,7 +156,7 @@ Which key each part of this package takes:
 
 | Export | Key |
 |---|---|
-| `autessaFirewall()` | A developer key works. When a key can't use the firewall, the error's `hint` says which key does |
+| `autessaFirewall()` | A developer key works. An API key also needs the `AAF_SESSION_START` permission, unless you sign session ids yourself with `AUTESSA_SESSION_SECRET`. When a key can't use the firewall, the error's `hint` says which key does |
 | `autessaTools()` | A developer key works. The key decides which tools are listed: its owner's access to tables, Drives and company tools |
 | `autessaCardTools()` | An API key with "Pay with Agent Cards", made by a company admin, with a card bound to it |
 | `autessaAgentTool()` | A developer key that can open the agent (ask the owner to share it), or an API key allowed to use it |
@@ -201,38 +204,46 @@ This chapter covers the six exports of this package first, then the Autessa feat
 
 The middleware hooks into three AI SDK steps: `transformParams` (before the model is called), `wrapGenerate` and `wrapStream` (around the model call).
 
-1. **Pick the session.** The session id ties every check of one conversation together. It is, in order: the `sessionId` option (a string, or a function of the call that returns one); else `providerOptions.autessa.sessionId` on the call; else the id this middleware recorded on an earlier assistant message in the prompt (`providerMetadata.autessa.sessionId`, which the AI SDK copies into `response.messages`); else a new random id.
+1. **Pick the session.** The session id ties every check of one conversation together. It is your own id for the conversation: the `sessionId` option (a string, or a function of the call that returns one), else `providerOptions.autessa.sessionId` on the call. The SDK turns it into a signed session id, so nobody can pick or fake another conversation's. With neither, the call is refused (see `missingSession`).
 2. **Check the tool definitions** (`TOOL_DEFINITIONS`). The function tools passed to the model are sent to the firewall, but only the ones it hasn't seen yet with this key and policy (see the tool-definition cache below). Withheld tools are removed from the call. If `toolChoice` forced a removed tool, it becomes `auto`.
-3. **Clean the history.** Your app sends the whole conversation on every call, so a message the firewall stopped earlier comes back. The middleware swaps it for `[message removed by the firewall]`, a masked message for its masked text, and a withheld tool result for the note it got (see [What the middleware remembers](#what-the-middleware-remembers)).
+3. **Clean the history.** Your app sends the whole conversation on every call, so a message the firewall stopped earlier comes back. The middleware swaps it for the text the server gave for it (`[message removed by policy]` by default), a masked message for its masked text, and a withheld tool result for the text the model got instead (see [What the middleware remembers](#what-the-middleware-remembers)).
 4. **Check what is new.** If the last message is the user's, its text is checked (`USER_INPUT`). If it is a tool message, each tool result in it is checked (`TOOL_RESULT`), in parallel.
-5. **Stop before the model when needed.** If the user's message stops, the model is not called. The call returns the safe reply (or the challenge question) as the model's answer, with `finishReason` `content-filter` and zero token usage.
+5. **Stop before the model when needed.** If the user's message stops, the model is not called. The call returns the safe reply as the model's answer, with `finishReason` `content-filter` and zero token usage.
 6. **Call the model.** With `generateText`, or with `streamText` in the default `buffer` mode, the whole answer is collected first.
 7. **Check the answer.** Each tool call the model made is checked (`TOOL_CALL`) and the reply text (`FINAL_RESPONSE`), in parallel. A call to a tool withheld earlier in the session is refused without asking the server.
-8. **Act on the verdicts.** Stopped tool calls are dropped (never run) and a note `I wasn't allowed to run <tool names>.` is added to the reply. A stopped reply is replaced with the safe reply. A masked reply is replaced with its masked text. Then the answer is returned (or replayed as a stream).
+8. **Follow the verdicts.** A stopped tool call never runs, and the model gets a short text as its result, such as `This can't be done.` When no other call in the step is left to run, the model is asked again within the same step (up to three times), so the person gets its own answer. Otherwise the allowed calls run, and the next step tells the model about the stopped one. A stopped reply is replaced with the safe reply, and a masked one with its masked text. Then the answer is returned (or replayed as a stream).
 
-Each check is one call to `POST /clients/aaf/inspect` with the session id, the phase, the content, and your `policyName`, `subjectId` and `profile` when set.
+What to do with each verdict is decided by `decide()` from `@autessa/firewall`, which follows the server's own instructions. An action it doesn't know stops the step.
+
+Each check is one call to `POST /clients/aaf/inspect` with the signed session id, the phase, the content, and your `policyName`, `subjectId` and `profile` when set. Starting a conversation takes one more call (`POST /clients/aaf/session/start`), unless you set `AUTESSA_SESSION_SECRET` to sign ids on your own server.
 
 #### Main operations: the options
 
 | Option | Default | What it does |
 |---|---|---|
 | `client` / `apiKey` | env `AUTESSA_API_KEY` | Which Autessa key to use. `client` also takes `baseUrl`, `timeoutMs`, `maxAttempts`, or a client you built. |
-| `firewall` | built from `client` | Use a `Firewall` from `@autessa/firewall` that you already have, instead of building one. |
-| `sessionId` | `providerOptions.autessa.sessionId`, else the id on earlier assistant messages, else a new id | Ties checks to a conversation. Pass a string or `(params) => string`. Every step of a multi-step call shares one id: the middleware records it on the assistant's message parts (`providerMetadata.autessa.sessionId`), so later turns that send `response.messages` back keep it too. When you pass it, it wins over the others. |
+| `firewall` | built from `client` | Use a `Firewall` you built. Build one for the whole server and pass it to every middleware: it keeps the signed session ids, so a conversation is started once and not on every request. It also takes the session settings: `new Firewall(client, { sessions: { secret, environment } })`. |
+| `sessionId` | `providerOptions.autessa.sessionId` on the call | Your id for the conversation (the chat id), from your server's records. Pass a string or `(params) => string`. A placeholder such as `demo`, or an id under 8 bytes, throws an error whose code starts with `CONVERSATION_ID_`. |
+| `missingSession` | `'refuse'` | What to do when a call has no conversation id. `'refuse'` throws a `TypeError` before any firewall request, also with `failOpen`. `'per_call'` checks each call as a new conversation and logs a warning once per process: tries and approvals don't carry over, and a tool call that needs an approval is stopped without waiting for one. |
 | `policyName` | your default policy | Which firewall policy to apply. |
-| `subjectId` | none | Your stable id for the end user the conversation is about. Per-person checks (tries, locks, sensitive-record limits, unusual-request baselines) need it. |
+| `subjectId` | none | Your stable id for the signed-in person the conversation is about. It is sent with every check. Verification and per-person checks (tries, locks, sensitive-record limits, unusual-request baselines) need it. |
 | `profile` | policy setting | `fast`, `balanced` or `thorough`: which detection layers run. |
-| `safeReply` | `Sorry, I can't help with that request.` | What the user sees when something is blocked and the policy sends no reply of its own. The policy's `safeReply` from the verdict always wins. |
-| `streamMode` | `buffer` | `buffer` holds a streamed reply until it is checked, so a blocked reply is never shown and a blocked tool call never runs. `audit-only` streams right away and checks only at the end, to record what the policy says: **nothing is stopped, a blocked reply has already been shown, and blocked tool calls run.** (The user's message, tool results and tool definitions are still checked and enforced before the model.) In `audit-only`, if the end check can't run, the stream ends with an `error` part (reported to `streamText`'s `onError`) unless `failOpen` is set; a setup problem (such as a missing or rejected key) ends it with an `error` part either way. `passthrough` is the old name for `audit-only`: it still works, warns once (`DeprecationWarning`), and will be removed in a future major version. |
-| `inspectToolDefinitions` | `true` | Check tool definitions and remove blocked tools. A tool removed this way stays refused in that session (until a later check is sent its definition and lets it through, as the server does): if the model calls it anyway, the call is dropped locally (reason `TOOL_WITHHELD`). |
-| `toolServer` | `ai-sdk` | Name recorded as the tools' source. Definitions are remembered per source and name, so a later change is caught. |
+| `safeReply` | `Sorry, I can't help with that.` | What the person sees when something is stopped and the server sends no reply of its own. |
+| `streamMode` | `buffer` | `buffer` holds a streamed reply until it is checked, so a stopped reply is never shown, even in part, and a stopped tool call never runs. `audit-only` streams right away and checks only at the end, to record what the policy says: **nothing is stopped, a blocked reply has already been shown, and blocked tool calls run.** (The user's message, tool results and tool definitions are still checked and enforced before the model.) In `audit-only`, if the end check can't run, the stream ends with an `error` part (reported to `streamText`'s `onError`) unless `failOpen` covers the failure. |
+| `inspectToolDefinitions` | `true` | Check tool definitions and remove blocked tools. A tool removed this way stays refused in that session (until a later check is sent its definition and lets it through, as the server does): if the model calls it anyway, the call doesn't run and the server isn't asked (reason `TOOL_WITHHELD`). |
+| `toolServer` | `ai-sdk` | Name recorded as the tools' source. Definitions are remembered per source and name, so a later change is caught. It is sent on tool calls and results too, unless `inspectToolDefinitions` is `false`. |
+| `gatedTools` | none | Names of tools that need a verified person. |
+| `sensitiveTools` | none | Names of tools that return sensitive records. |
+| `toolTypes` | none | The kind of a tool, by name, for example `{ send_invoice: 'SEND_EMAIL' }`. |
 | `checks` | all on | Turn single checks off: `{ userInput, toolResults, toolCalls, finalResponse }`. |
 | `toolDefinitionCache` | shared | Where tool-definition verdicts are remembered. The default cache is shared with `autessaTools()`. |
 | `onVerdict` | none | Called with `{ phase, sessionId, verdict, toolName?, blockedTools? }` for every check. It is awaited, so an error it throws fails the call. |
-| `failOpen` | `false` | When Autessa can't answer a check (it is unreachable, times out, fails with a server error or sends an answer that can't be read): `false` fails the call, so nothing goes through unchecked; `true` continues without that check. A setup problem fails the call even with `true`: no API key, a key Autessa rejects, a key without the firewall permission, an account out of credit, or a request Autessa refuses. The error (`AuthError`, `PermissionError`, `BudgetError`, `ValidationError`) has a `hint` that says what to fix. |
-| `store` | in memory, in this middleware | Where the middleware remembers things per session between calls: which earlier messages and tool results it stopped or masked, and a duress answer given at a challenge (for the rest of the session). One store holds both, under separate keys: `{ get(key), set(key, value) }` with string values, sync or async. The default keeps at most 1,000 sessions (the least recently used is forgotten first) and is lost on restart, isn't shared between server instances, and starts empty when you build a new middleware per request. Pass one backed by Redis or your database to share it. See [What the middleware remembers](#what-the-middleware-remembers) and [Answering a challenge](#answering-a-challenge-onchallenge). |
-| `timeout` | the client's timeout (30 s per attempt) | Longest one check may take, in milliseconds, retries included. Running out of time counts as a failed check (see `failOpen`). |
+| `failOpen` | `false` | `false`: a check that can't be made fails the call, so nothing goes through unchecked. `true`: the call goes on without that check, but only when Autessa can't be reached, times out, is overloaded or fails. Every other error fails the call either way: no API key, a key Autessa rejects, a key without the firewall permission, an account out of credit, a refused request or session id, or an answer that isn't a verdict. |
+| `store` | in memory, in this middleware | Where the middleware remembers, per session, which earlier messages and tool results it stopped or masked: `{ get(key), set(key, value) }` with string values, sync or async. The default keeps at most 1,000 sessions (the least recently used is forgotten first) and is lost on restart, isn't shared between server instances, and starts empty when you build a new middleware per request. Pass one backed by Redis or your database to share it. See [What the middleware remembers](#what-the-middleware-remembers). |
+| `timeout` | the client's timeout (30 s per attempt) | Longest one check may take, in milliseconds, retries included. Running out of time counts as Autessa not answering (see `failOpen`). |
 | `onChallenge` | none | Lets the person answer an "Ask to verify" (CHALLENGE) on their message or on a tool call, through your own masked input. See [Answering a challenge](#answering-a-challenge-onchallenge). |
+
+`gatedTools`, `sensitiveTools` and `toolTypes` can only add protection. When the policy has a setting for the tool, the policy's is used.
 
 Or pass the session per call (`conversationId` is your server's id for the conversation, never one sent by the browser):
 
@@ -244,37 +255,36 @@ await generateText({ model, prompt, providerOptions: { autessa: { sessionId: con
 
 | Feature | What you add |
 |---|---|
-| Checks that span turns (holds, counters, locks) | `sessionId`: one id per conversation, made and kept by your server. Never take it from the browser. Without it, the middleware reads the id recorded on earlier assistant messages, and in a chat app those messages come back from the browser, so the person could change it. |
-| Per-person checks (tries, locks, sensitive-record limits) | `subjectId`: your own id for the signed-in user. It is a middleware option, so wrap the model per request (or per user): `wrapLanguageModel({ model, middleware: autessaFirewall({ subjectId, sessionId }) })`, as in the quickstart. Never wrap once for the whole server with one user's ids: every user would share one subject and one session. A middleware built per request starts with an empty memory, so anything it remembers between calls is lost unless you give it a shared `store`. |
-| Verification (`CHALLENGE`) | `onChallenge`: show the question in your own masked input and return what the person typed. The middleware sends the answer to Autessa's verify endpoint (never to the model), and on a pass the waiting model call or tool call runs. Without it, the person gets the challenge question and the turn stops. See [Answering a challenge](#answering-a-challenge-onchallenge). |
-| Approvals (`REQUIRE_APPROVAL`) | The person gets the safe reply (on a tool call: the call is dropped). Nothing in the middleware waits for an approval or resumes the call. |
-| Alerts (`FLAG`, `DURESS`) | `onVerdict`, to log or alert. `DURESS` must never be shown to the person. |
+| Checks that span turns (tries, approvals, counters, locks) | `sessionId`: one id per conversation, made and kept by your server. Never take it from the browser. Without one the call is refused (see `missingSession`). The middleware doesn't read an id from earlier messages: in a chat app those come back from the browser, so the person could change it. |
+| Per-person checks (tries, locks, sensitive-record limits) | `subjectId`: your own id for the signed-in user. It is a middleware option, so wrap the model per request (or per user): `wrapLanguageModel({ model, middleware: autessaFirewall({ subjectId, sessionId }) })`, as in the quickstart. Never wrap once for the whole server with one user's ids: every user would share one subject and one session. A middleware built per request starts with an empty memory, so share one `firewall` and one `store` between them. |
+| Verification (`CHALLENGE`) | `onChallenge`: show the question in your own masked input and return what the person typed. The middleware sends the answer to Autessa's verify endpoint (never to the model). On a pass it checks the same step again, and the new verdict decides. Without the hook the step is stopped. See [Answering a challenge](#answering-a-challenge-onchallenge). |
+| Approvals (`REQUIRE_APPROVAL`) | Nothing. At a tool call the model is told the call is waiting for approval, and the same call later in the same conversation runs once an admin approves it. Anywhere else the step is stopped. |
+| Alerts | `onVerdict`, to log each verdict. To act on the alerts your team gets, see [Alerts](#alerts). |
 | A named policy | `policyName`. Without it, your company's default policy applies. |
-| Streamed replies that are never shown unchecked | `streamMode: 'buffer'` (the default). `audit-only` (formerly `passthrough`) only records: replies and tool calls go through before their check. |
+| Streamed replies that are never shown unchecked | `streamMode: 'buffer'` (the default). `audit-only` only records: replies and tool calls go through before their check. |
 | Autessa tools' definitions | `autessaTools()` checks them when it loads them (on by default). |
 
 **Other exports for the middleware**
 
 | Export | What it is |
 |---|---|
-| `DEFAULT_SAFE_REPLY` | `Sorry, I can't help with that request.` |
-| `NOT_AVAILABLE` | `That isn't available right now.`: what the model gets in place of a tool call or result stopped for duress |
-| `REMOVED_PLACEHOLDER` | `[message removed by the firewall]`: what a stopped user message becomes in later prompts |
+| `DEFAULT_SAFE_REPLY` | `Sorry, I can't help with that.` |
+| `REMOVED_PLACEHOLDER` | `[message removed by policy]`: what a stopped user message becomes in later prompts when the server sent no text for it |
 | `TOOL_WITHHELD_VERDICT` | The verdict reported to `onVerdict` for a call to a withheld tool: `{ action: 'BLOCK', enforced: true, reasons: ['TOOL_WITHHELD'] }` |
-| `isEnforcedDuress(verdict)` | True for an enforced `DURESS` |
 | `redactedTextOf(verdict)` | The verdict's masked text, or `undefined` when there is none or the policy is in monitor mode |
-| `stops(verdict)`, `withheldToolNames(verdict, tools?)` | Re-exported from `@autessa/firewall`: whether a step must not go ahead, and the tool names a definitions check withheld |
+| `Firewall`, `decide(verdict, { phase, ... })`, `stops(verdict)`, `withheldToolNames(verdict, tools?)` | Re-exported from `@autessa/firewall`: the client for the checks, what to do with a verdict, whether a step must not go ahead, and the tool names a definitions check withheld |
 | `MemorySessionStore`, `SessionStore` | The default store (`new MemorySessionStore(maxKeys = 1000)`, with `get`, `set`, `clear`) and the interface for your own |
 | `ToolDefinitionCache`, `sharedToolDefinitionCache` | The tool-definition cache (`new ToolDefinitionCache(maxEntries = 2000)`, with `get`, `set`, `clear`, `size`) and the one shared by default |
-| `collectContent(parts)` | Rebuilds text and tool calls from AI SDK stream parts |
-| Types | `AutessaFirewallOptions`, `StreamMode`, `VerdictEvent`, `ChallengeEvent`, `OnChallenge` |
+| `collectContent(parts)` | Rebuilds text, reasoning and tool calls from AI SDK stream parts |
+| Types | `AutessaFirewallOptions`, `MissingSession`, `StreamMode`, `VerdictEvent`, `ChallengeEvent`, `OnChallenge` |
 
 #### What you get back
 
-Your app gets the usual AI SDK result. What the firewall did shows in four places:
+Your app gets the usual AI SDK result. What the firewall did shows here:
 
-- **The text.** A stopped reply or message becomes the safe reply (or the challenge question); a masked one becomes the masked text.
-- **The tool calls.** A stopped call is missing from the step, with the note `I wasn't allowed to run <tool names>.` added to the reply text. If no tool calls are left, `finishReason` becomes `stop` instead of `tool-calls`, so the loop ends.
+- **The text.** A stopped reply or message becomes the safe reply; a masked one becomes the masked text.
+- **The tool calls.** A stopped call is missing from the step: it didn't run. The model got the reason as its result and answered again, so the step holds that answer, and its usage covers every answer. If no tool calls are left, `finishReason` becomes `stop` instead of `tool-calls`, so the loop ends. A model that keeps asking for stopped calls ends with the safe reply.
+- **A forced tool call.** When `toolChoice` forces a call and the firewall stops it, the AI SDK throws its `ToolChoiceViolationError`.
 - **`finishReason`.** `content-filter` when the reply or the user's message was stopped (a masked reply finishes normally).
 - **`onVerdict`.** Every verdict, with `phase`, `sessionId`, `verdict`, `toolName` (for `TOOL_CALL` and `TOOL_RESULT`) and `blockedTools` (for `TOOL_DEFINITIONS`).
 
@@ -282,12 +292,13 @@ The verdict (`InspectResponse` from `@autessa/firewall`) has:
 
 | Field | Meaning |
 |---|---|
-| `action` | `ALLOW` (go on), `FLAG` (go on; recorded for review), `CHALLENGE` (the person must verify first), `REQUIRE_APPROVAL` (a person must approve first), `BLOCK` (stop; send a safe reply), `DURESS` (the person used their duress word) |
+| `action` | `ALLOW` (go on), `FLAG` (go on; recorded for review), `CHALLENGE` (the person must verify first), `REQUIRE_APPROVAL` (a person must approve first), `BLOCK` (stop). Any other action stops too |
 | `enforced` | `false` when the policy is in monitor mode: the action is only what the policy *would* do, and the middleware changes nothing |
 | `reasons` | Codes such as `PROMPT_INJECTION`, `TOOL_WITHHELD`, `APPROVAL_REJECTED`. New codes are added over time |
 | `findings` | Details. For tool definitions each has `kind` (`TOOL_POISONING`, `DEFINITION_CHANGED`, `HIDDEN_INSTRUCTIONS`, `EXCESSIVE_PERMISSION`), the tool name and the tool's own action |
 | `eventId` | The logged event. On `REQUIRE_APPROVAL` it is the approval ID an admin approves or rejects |
-| `safeReply` | The policy's reply to show instead of a blocked or challenged message |
+| `instructions` | The steps the server asks for, with the texts to use. The middleware follows them |
+| `safeReply` | The policy's reply to show instead of a stopped message |
 | `redactedText` | The checked text with personal data masked, when something was masked |
 | `withheldTools` | For `TOOL_DEFINITIONS`: the tools to hide, as `server/name` or `name` |
 | `challenge` | For `CHALLENGE`: the `prompt` to ask, the `methods` and the `challengeId` |
@@ -297,32 +308,34 @@ The verdict (`InspectResponse` from `@autessa/firewall`) has:
 
 ##### What the firewall checks
 
-| When | Phase | What happens on BLOCK |
+| When | Phase | What happens when it stops |
 |---|---|---|
-| Before the model, last user message | `USER_INPUT` | The model is not called. The user gets the safe reply (or the challenge question on CHALLENGE, unless `onChallenge` collects a verified answer). On later calls, the stopped message is replaced with `[message removed by the firewall]` before the model sees the history. |
-| Before the model, tool results from the last step | `TOOL_RESULT` | The result is replaced with `This tool result was withheld by the Autessa firewall.`, so the model never reads it. On `DURESS` the model gets only "That isn't available right now."; see **Duress** below. |
-| When tools are passed to the model | `TOOL_DEFINITIONS` | Poisoned or changed tool definitions are removed before the model sees them. Each definition is checked once, and the result is shared with `autessaTools()`. |
-| After the model, each tool call | `TOOL_CALL` | The call is dropped (never runs) and the reply says the tool was not allowed. On `DURESS` the tool doesn't run either; see **Duress** below. |
-| After the model, a call to a tool withheld earlier in the session | none (refused locally) | The call is dropped without asking the server and reported to `onVerdict` as a `TOOL_CALL` BLOCK with reason `TOOL_WITHHELD`. |
+| Before the model, last user message | `USER_INPUT` | The model is not called and the person gets the safe reply. On later calls, the stopped message is replaced with `[message removed by policy]`, or the server's own text, before the model sees the history. |
+| Before the model, tool results from the last step | `TOOL_RESULT` | The result is replaced with `Result removed by policy.`, or the server's own text, so the model never reads it. The turn goes on. |
+| When tools are passed to the model | `TOOL_DEFINITIONS` | The withheld tools are left out before the model sees them, and the turn goes on. Each definition is checked once, and the result is shared with `autessaTools()`. |
+| After the model, each tool call | `TOOL_CALL` | The tool doesn't run, and the model gets `This can't be done.`, or the server's own text, as its result. For a call that waits for an approval it gets `This is waiting for approval. Try the same call again once it's approved.` |
+| After the model, a call to a tool withheld earlier in the session | none (refused here) | The same as a stopped tool call, without asking the server. `onVerdict` gets a `TOOL_CALL` BLOCK with reason `TOOL_WITHHELD`. |
 | After the model, the reply text | `FINAL_RESPONSE` | The reply is replaced with the safe reply. |
 
-`CHALLENGE` and `REQUIRE_APPROVAL` stop a step the same way as `BLOCK` (for `CHALLENGE`, the person sees the challenge question instead of the safe reply). When something is replaced, the model's reasoning for that reply is dropped too.
+`CHALLENGE` and `REQUIRE_APPROVAL` stop a step the same way as `BLOCK`, at every phase, unless the person verifies or the call is approved. When a reply is replaced, the model's reasoning, sources and raw copy of it are left out too.
 
-When a check returns `redactedText` (the firewall masked personal data in it), the masked text is used in place of the original: the user's message as the model sees it (on this call, and on later calls while `store` remembers it), a tool's result, or the reply. A masked reply still finishes normally (`finishReason` is not `content-filter`). In `streamMode: 'audit-only'` the reply has already been shown, so it is not masked.
+When a step goes ahead with `redactedText` (the firewall masked personal data in it), the masked text is used in place of the original: the user's message as the model sees it (on this call, and on later calls while `store` remembers it), a tool's result, or the reply. A masked reply still finishes normally (`finishReason` is not `content-filter`). In `streamMode: 'audit-only'` the reply has already been shown, so it is not masked.
 
 When your policy is in monitor mode, verdicts come back with `enforced: false`: nothing is blocked, replaced, masked or withheld, and `onVerdict` still reports what the policy would have done.
 
-`FLAG` never changes what the user sees. Use `onVerdict` to alert on it.
+`FLAG` lets the step go ahead.
 
-**Duress.** A person can be given a duress word: a word that looks like a normal answer but tells your team they are being forced. When the person uses it, the decision is `DURESS`. At a tool call, the tool doesn't run and the model is told only "That isn't available right now." — the same answer an Autessa agent gives. Never show `DURESS` to the person. The middleware asks the model again within the same step (up to three times), with the tool's result set to that sentence, so the person gets the model's own answer. When other tool calls in the same step are allowed, they run, and the next step tells the model the stopped one isn't available. At a tool result, the result is withheld and the model gets only that same sentence in its place. At any other point (the user's message, the reply) the turn carries on as normal; use `onVerdict` to alert your team. In `streamMode: 'audit-only'` tool calls are only recorded, not stopped, so a tool runs under duress there too; use the default `buffer` mode.
+##### Alerts
+
+To react in your own system when the firewall alerts your team (for example when someone uses their duress word), poll `events({ since })` from `@autessa/firewall` in a separate job and act on the events you care about. The job needs its own key with the `AAF_MONITOR` permission: Autessa refuses a key that can both read alerts and check traffic, so your agent's key can't see who raised one. See [Alerts](https://github.com/Autessa-Inc/autessa-js/tree/main/packages/firewall#alerts) in the `@autessa/firewall` guide.
 
 ##### What the middleware remembers
 
-Your app keeps the history, so the middleware cleans it on the way to the model. A stopped user message comes back on every later call in the messages you send. The middleware recognises it by the safe reply that follows it (marked in `providerMetadata.autessa`, which the AI SDK copies into `response.messages`), or, when you pass a fixed `sessionId`, by what it remembers for that session in `store`. Either way the model gets `[message removed by the firewall]` in its place. A withheld or masked tool result stays that way on later steps from that memory too.
+Your app keeps the history, so the middleware cleans it on the way to the model. A stopped user message comes back on every later call in the messages you send. The middleware recognises it by the safe reply that follows it (marked in `providerMetadata.autessa`, which the AI SDK copies into `response.messages`), or by what it remembers for that session in `store`. Either way the model gets the removed text in its place. A withheld or masked tool result stays that way on later steps from that memory too.
 
-Only the mark on the safe reply travels with the messages, so it works in any process. Everything else that happens on a later call (a masked user message, a stopped message in a history saved as plain text, a withheld or masked tool result on later steps) comes from `store`, the same store that keeps a duress answer for the rest of the session (see [Answering a challenge](#answering-a-challenge-onchallenge)). The default store is in memory, in this middleware instance: it is lost on restart, isn't shared between server instances, and starts empty when you build a new middleware per request. It keeps up to 1,000 sessions (the least recently used is forgotten first) and, per session, up to 500 replaced messages and 500 replaced tool results, so traffic in other conversations doesn't push a session's entries out. To make this hold everywhere, build one store and pass it to every middleware you create, backed by Redis or your database when you run more than one server instance.
+Only the mark on the safe reply travels with the messages, so it works in any process. Everything else that happens on a later call (a masked user message, a stopped message in a history saved as plain text, a withheld or masked tool result on later steps) comes from `store`. The default store is in memory, in this middleware instance: it is lost on restart, isn't shared between server instances, and starts empty when you build a new middleware per request. It keeps up to 1,000 sessions (the least recently used is forgotten first) and, per session, up to 500 replaced messages and 500 replaced tool results, so traffic in other conversations doesn't push a session's entries out. To make this hold everywhere, build one store and pass it to every middleware you create, backed by Redis or your database when you run more than one server instance.
 
-The store's keys are `autessa:rewrites:<sessionId>` and `autessa:duress:<sessionId>`; values are JSON strings. A store is any object with `get(key)` (returning a string, `null` or `undefined`) and `set(key, value)`, sync or async.
+The store's keys are `autessa:rewrites:<sessionId>`, with your own conversation id; values are JSON strings. A store is any object with `get(key)` (returning a string, `null` or `undefined`) and `set(key, value)`, sync or async.
 
 **The tool-definition cache** is separate from the store. It remembers, per tool definition, whether the firewall withheld it, keyed by a hash of the base URL, the API key, the policy name and the definition's name, description and input schema (the key itself is never stored). So a definition is checked once per key and policy, and a changed definition is checked again. `autessaTools()` and `autessaFirewall()` share one cache (`sharedToolDefinitionCache`, at most 2,000 entries) unless you pass your own. When a definitions check fails and `failOpen` lets the call go on, nothing is cached and nothing is withheld.
 
@@ -343,52 +356,49 @@ autessaFirewall({
 
 - The answer goes straight to Autessa's verify endpoint (`POST /clients/aaf/challenge/verify`). It is never added to
   the prompt, the response messages, another check or `onVerdict`.
-- On a pass, the request that was waiting runs: the model is called (`USER_INPUT`), or the tool call is kept and runs
-  (`TOOL_CALL`). No extra check is made: a turn with a challenge makes the same checks as one without, plus one verify.
+- On a pass, the same step is checked again, once, and the new verdict decides: the model is called or the tool runs
+  only when that verdict lets it. A second challenge stops the step.
 - When several tool calls in one step are challenged, the hook is called for one at a time, so your app shows one input.
-- A wrong answer, a cancel (`null`, `undefined` or `''`) or a locked session stops the request just as without a hook
-  (the person sees the challenge prompt; a tool call is dropped). `timeout` limits the verify call, not the person. If
-  verify can't run, the call fails, or with `failOpen` the request stops: it never runs unverified. A setup problem
-  (such as a missing or rejected key) fails the call either way. An error your hook throws is passed on.
-- The duress word looks like a pass, as in an Autessa agent, but the request that was waiting doesn't run: the tool
-  doesn't run and the model gets only `That isn't available right now.` as its result (`TOOL_CALL`), or that is the
-  reply and the model isn't called (`USER_INPUT`, with `finishReason` `stop`). For the rest of the session nothing is
-  asked again: anything the firewall asks to verify, and that tool even when the firewall now allows it, get the same
-  answer. Nothing the model or the person sees mentions duress.
-- That "rest of the session" memory lives in `store`. With the default store it lasts only in this middleware
-  instance; a restart, another server instance or a middleware built per request without a shared `store` doesn't
-  have it. Pass a shared `store` so it holds everywhere.
-- With `streamMode: 'audit-only'`, tool calls are only audited, so a challenge on a tool call is not offered.
-- Without `onChallenge`, nothing changes: the person sees the challenge prompt and the turn stops.
+- A wrong answer, a cancel (`null`, `undefined` or `''`), a locked session or a verify call that fails stops the step.
+  `timeout` limits the verify call, not the person. An error your hook throws is passed on.
+- When the second check can't be made, the call fails, or with `failOpen` the step is stopped: passing alone never runs
+  it.
+- With `streamMode: 'audit-only'`, tool calls are only recorded, so a challenge on a tool call is not offered.
+- Without `onChallenge`, the step is stopped: the person gets the safe reply, or the model is told the call can't be
+  done.
 
 #### Key, permissions and limits
 
 - A developer key works. A key without the firewall permission fails with a `PermissionError` whose `hint` says which key works.
+- By default Autessa signs the session ids, and an API key needs the `AAF_SESSION_START` permission for it. To sign on your own server, create a secret under **AI Firewall > Session signing** and set `AUTESSA_SESSION_SECRET`.
 - Each check is one API call; a turn with tools makes several (tool definitions on first sight, each tool call, each tool result, the reply).
 - A check takes at most `timeout` ms when you set it, otherwise up to 30 seconds per attempt with up to 5 attempts.
 - A challenge allows a limited number of tries, then locks for the conversation.
-- The default store keeps 1,000 sessions, and per session 500 replaced messages and 500 replaced tool results. A duress answer remembers up to 100 guarded tools per session.
+- The default store keeps 1,000 sessions, and per session 500 replaced messages and 500 replaced tool results.
 
 #### Good to know
 
-- **A new account only flags.** It has no enforcing policy, so you get `FLAG` and nothing stops. In the Autessa web app, under **AI Application Firewall**, set the policy to **Enforce** and add a BLOCK rule (for example for prompt injection); the same message then comes back `BLOCK` and is stopped.
+- **Without a policy, nothing is checked.** Every verdict is `ALLOW`, with a warning in `warnings`. In the Autessa web app, under **AI Application Firewall**, create a policy, set it to **Enforce** and add a BLOCK rule (for example for prompt injection); the same message then comes back `BLOCK` and is stopped.
 - **Monitor mode is advice only.** When `enforced` is false, the middleware never blocks, replaces, masks or withholds anything.
-- **Wrap per request.** `subjectId` and a fixed `sessionId` are per user and per conversation, so build the middleware in your request handler, and share one `store` between those middlewares.
+- **Wrap per request.** `subjectId` and `sessionId` are per user and per conversation, so build the middleware in your request handler, and share one `firewall` and one `store` between those middlewares.
 - **`buffer` streams all at once.** In the default `buffer` mode the middleware reads the model's whole stream, checks it, then replays it, so the reader gets the reply only after the check. Use `audit-only` only where a reply shown before its check is acceptable.
 - **Only text is checked in a user message.** The text parts are sent; files and images in the message are not. When a stopped message is replaced in later prompts, its files are dropped too; when a masked message is replaced, its files are kept.
 - **Tool arguments** are sent as the parsed JSON object the model wrote. Input that isn't a JSON object is sent as `{ input: <value> }`.
 - **Provider-executed tools** (the model provider runs them, `providerExecuted`) aren't checked, and neither are provider-defined tools in the definitions check: only `function` tools.
-- **Approvals don't resume.** On `REQUIRE_APPROVAL` the step stops. The firewall keeps the same approval ID while the same call waits; once an admin approves it, the same call in that session goes ahead on a later turn.
+- **Approvals don't resume by themselves.** The turn goes on while the call waits. Once an admin approves it, the same call (same tool and arguments) in that conversation runs when the model makes it again on a later turn.
+- **A stopped call next to one your app runs itself** (a client-side tool) is told to the model only by the middleware that stopped it, not by one built for the next request.
 
 #### A complete example
 
-A streaming chat handler: one shared store, a per-request middleware with the user's ids, verdicts logged, and challenges answered through your own masked input.
+A streaming chat handler: one shared firewall and store, a per-request middleware with the user's ids, verdicts logged, and challenges answered through your own masked input.
 
 ```ts
 import { anthropic } from '@ai-sdk/anthropic';
 import { streamText, wrapLanguageModel, type ModelMessage } from 'ai';
-import { autessaFirewall, MemorySessionStore, type VerdictEvent } from '@autessa/ai-sdk';
+import { autessaFirewall, Firewall, MemorySessionStore, type VerdictEvent } from '@autessa/ai-sdk';
 
+// One for the whole process: it keeps the signed session id of each conversation.
+const firewall = new Firewall();
 // One store for the whole process, so what the firewall stopped or masked stays replaced on later turns.
 // With several server instances, pass an object with get(key) and set(key, value) backed by Redis or your database.
 const store = new MemorySessionStore();
@@ -408,6 +418,7 @@ export async function* chat(
   const model = wrapLanguageModel({
     model: anthropic('claude-opus-5-5'),
     middleware: autessaFirewall({
+      firewall,
       subjectId: userId,
       sessionId: conversationId,
       store,
@@ -437,7 +448,7 @@ export async function* chat(
 
 1. `autessaTools()` calls `GET /clients/agent-tools?include=builtin,tenant` and gets every tool the key may run.
 2. It keeps only the names in `only` and drops the names in `exclude`.
-3. Unless `inspectDefinitions` is `false`, it sends the definitions it hasn't seen yet to the firewall's `TOOL_DEFINITIONS` check (server name `autessa`) and drops any the firewall withholds. The result goes into the shared tool-definition cache, so `autessaFirewall()` doesn't check them again.
+3. Unless `inspectDefinitions` is `false`, it sends the definitions it hasn't seen yet to the firewall's `TOOL_DEFINITIONS` check (server name `autessa`) and leaves out any the firewall withholds. The result goes into the shared tool-definition cache, so `autessaFirewall()` doesn't check them again.
 4. It wraps each remaining tool with the AI SDK's `tool()` and `jsonSchema()`.
 5. When the model calls a tool, the AI SDK runs it: `POST /clients/agent-tools/{name}/invoke` with the arguments and your `sessionId`. The tool's output goes back to the model.
 
@@ -448,7 +459,9 @@ export async function* chat(
 | `client` | env `AUTESSA_API_KEY` | Which Autessa key to use. The key decides which tools appear. |
 | `include` | `['builtin', 'tenant']` | Built-in feature tools (`builtin`), your company's tools (`tenant`), or both. |
 | `only` / `exclude` | all | Pick tools by name. |
-| `sessionId` | none | Ties tool runs to a conversation, for firewall checks and history. Pass the same id as the middleware. |
+| `sessionId` | none | Ties tool runs to a conversation, for firewall checks and history. Pass the same id as the middleware. Optional: without it the definitions are checked under a new id, so you can load the tools before any conversation exists. |
+| `subjectId` | none | Your id for the signed-in person, sent with the definition check. Pass the same one as the middleware. |
+| `firewall` | built from `client` | The `Firewall` for the definition check. Pass the one the middleware uses, so both share its signed session ids. |
 | `inspectDefinitions` | `true` | Check the definitions with the firewall when loading and drop blocked tools. |
 | `policyName` | default policy | Policy for that check. |
 | `toolDefinitionCache` | shared | Where tool-definition verdicts are remembered. The default is the cache shared with `autessaFirewall()`. |
@@ -492,15 +505,17 @@ A `ToolSet`: an object of AI SDK tools keyed by tool name. When the model calls 
 ```ts
 import { anthropic } from '@ai-sdk/anthropic';
 import { generateText, stepCountIs, wrapLanguageModel } from 'ai';
-import { autessaFirewall, autessaTools } from '@autessa/ai-sdk';
+import { autessaFirewall, autessaTools, Firewall } from '@autessa/ai-sdk';
+
+const firewall = new Firewall();
 
 // userId: from your sign-in. conversationId: made and kept by your server, one per conversation.
 export async function askDrive(userId: string, conversationId: string, question: string): Promise<string> {
-  const tools = await autessaTools({ only: ['drive_search', 'drive_read'], sessionId: conversationId });
+  const tools = await autessaTools({ firewall, only: ['drive_search', 'drive_read'], sessionId: conversationId, subjectId: userId });
   const { text } = await generateText({
     model: wrapLanguageModel({
       model: anthropic('claude-opus-5-5'),
-      middleware: autessaFirewall({ subjectId: userId, sessionId: conversationId }),
+      middleware: autessaFirewall({ firewall, subjectId: userId, sessionId: conversationId }),
     }),
     tools,
     stopWhen: stepCountIs(5),
@@ -636,7 +651,7 @@ export async function buySupplies(userId: string, conversationId: string): Promi
 1. The first call opens a conversation (`POST /clients/agents/execute-create`) and sends the message (`POST /clients/agents/execute`) with environment variables for the agent's tools: `externalId` set to your session id, plus one per `metadata` key.
 2. Calls that arrive while the conversation opens wait for it, so one tool never opens two conversations. A failed open is forgotten, so the next call tries again.
 3. Later calls send the message to the same conversation, with `promptTemplateVariables` on every turn.
-4. `reset()` forgets the conversation and the session id: the next call starts a new one.
+4. `reset()` forgets the conversation: the next call starts a new one, with the same `sessionId`.
 
 #### Main operations
 
@@ -646,7 +661,8 @@ export async function buySupplies(userId: string, conversationId: string): Promi
 | `description` | `Ask a specialist Autessa agent. Send it one message; it replies in the same conversation each time.` | What the agent does. The model reads this to decide when to call it. Be specific. |
 | `client` | env `AUTESSA_API_KEY` | Which Autessa key to use. |
 | `agents` | built from `client` | Use your own `Agents` instance from `@autessa/agents`. Wins over `client`. |
-| `sessionId` | a new id per tool | Your conversation id. The agent's tools see it as the `externalId` environment variable. |
+| `sessionId` | none | Your conversation id. The agent's tools see it as the `externalId` environment variable. |
+| `missingSession` | `'refuse'` | With no `sessionId`: `'refuse'` throws a `TypeError` before the agent is called, because a tool shared by every user would give them all one id. `'per_call'` sends a new `externalId` with every message and logs a warning once per process. |
 | `metadata` | none | Extra environment variables for the agent's tools (strings, numbers or booleans, sent as strings), sent when the conversation starts. |
 | `promptTemplateVariables` | none | Values for the agent's prompt template variables, sent on every turn. |
 
@@ -668,7 +684,7 @@ The model gets `{ reply, conversationId }`. When the call fails with an Autessa 
 
 #### Good to know
 
-- Create one tool per conversation (or pass `sessionId`). A tool built once at module level would share one Autessa conversation between all your users.
+- Create one tool per conversation, with that conversation's `sessionId`. A tool built once at module level would share one Autessa conversation between all your users.
 - The agent's own firewall policy runs on Autessa on every turn. Your middleware also checks the call and the reply on your side.
 
 #### A complete example
@@ -863,7 +879,7 @@ Everything under [the firewall middleware](#autessafirewall-the-firewall-middlew
 1. Your code (here, the middleware) sends one check per point of a turn with a session id, the phase and the content.
 2. Autessa runs its detection layers and applies a firewall policy: the company's default policy, or the one named in `policyName`.
 3. Autessa returns a verdict: an action, whether the policy enforced it, the reasons, findings and helpers such as a safe reply.
-4. The middleware acts on the verdict.
+4. The middleware follows the verdict.
 5. Every check is logged as an event. Events show in Autessa under Firewall → Events.
 
 Configuration lives in the Autessa web app under **AI Application Firewall**: set the policy to **Enforce**, add rules (for example a BLOCK rule for prompt injection), create named policies, give an agent its own override, and review pinned tool definitions. A CDK project can also set an agent's policy in code with `FirewallPolicy`.
@@ -883,7 +899,7 @@ For anything else the firewall offers (answering a challenge outside a turn, aut
 
 #### What you get back
 
-The verdict fields are in [the middleware's What you get back](#what-you-get-back). `stops(verdict)` is true only for an enforced `BLOCK`, `CHALLENGE` or `REQUIRE_APPROVAL`, or an enforced `DURESS` at a tool call or tool result.
+The verdict fields are in [the middleware's What you get back](#what-you-get-back). `stops(verdict)` is true for every enforced action other than `ALLOW` and `FLAG`.
 
 #### Key, permissions and limits
 
@@ -904,20 +920,21 @@ See what the policy would stop before you turn on Enforce: run in monitor mode a
 ```ts
 import { anthropic } from '@ai-sdk/anthropic';
 import { generateText, wrapLanguageModel } from 'ai';
-import { autessaFirewall } from '@autessa/ai-sdk';
+import { autessaFirewall, Firewall, stops } from '@autessa/ai-sdk';
 
-const STOPPING = new Set(['BLOCK', 'CHALLENGE', 'REQUIRE_APPROVAL']);
+const firewall = new Firewall();
 const tally: Record<string, number> = {};
 
 export async function answer(userId: string, conversationId: string, prompt: string): Promise<string> {
   const model = wrapLanguageModel({
     model: anthropic('claude-opus-5-5'),
     middleware: autessaFirewall({
+      firewall,
       subjectId: userId,
       sessionId: conversationId,
       onVerdict: ({ phase, verdict }) => {
         // In monitor mode `enforced` is false: the action is what the policy would have done.
-        if (!verdict.action || !STOPPING.has(verdict.action)) return;
+        if (!stops({ ...verdict, enforced: true })) return;
         const key = `${phase} ${verdict.action}${verdict.enforced === false ? ' (monitor)' : ''}`;
         tally[key] = (tally[key] ?? 0) + 1;
       },
@@ -1133,7 +1150,7 @@ Calls to Autessa raise `AutessaError` subclasses from `@autessa/core`. Each has 
 
 | HTTP status | Error | Usual cause |
 |---|---|---|
-| 400, 422 | `ValidationError` | A request Autessa refused (a field it doesn't know, a bad value) |
+| 400, 422 | `ValidationError` | A request Autessa refused (a field it doesn't know, a bad value), or a conversation id that is a placeholder or too short (`CONVERSATION_ID_...`) |
 | 401 | `AuthError` | No key, or a key Autessa rejects |
 | 402 | `BudgetError` | The account is out of credit |
 | 403 | `PermissionError` | The key lacks a permission (for example the firewall, or "Pay with Agent Cards") |
@@ -1146,11 +1163,12 @@ Calls to Autessa raise `AutessaError` subclasses from `@autessa/core`. Each has 
 | Problem | What to do |
 |---|---|
 | `No API key. Set AUTESSA_API_KEY or pass { apiKey } to the client.` | Set `AUTESSA_API_KEY`, or pass `apiKey` / `client`. |
-| Nothing is ever blocked | The policy is in monitor mode or has no BLOCK rule: set it to Enforce in AI Application Firewall, or name an enforcing policy with `policyName`. |
+| `Autessa firewall needs a conversation id ...` | Pass `sessionId`: your server's id for the conversation. |
+| Nothing is ever blocked | The company has no policy, or the policy is in monitor mode or has no BLOCK rule: set it to Enforce in AI Application Firewall, or name an enforcing policy with `policyName`. |
 | A stopped message comes back on the next turn | Give every middleware the same `store` (and, across servers, a shared one), and send back `response.messages` so the safe reply's mark travels with the history. |
 | Checks don't line up across turns | Pass the same `sessionId` (your server's conversation id) on every turn. |
 | Every user shares one subject | You wrapped the model once at module level: wrap it per request with that user's `subjectId`. |
-| Calls fail when Autessa is unreachable | That is the default (`failOpen: false`). Set `failOpen: true` to continue without the check; setup problems still fail. |
+| Calls fail when Autessa is unreachable | That is the default (`failOpen: false`). Set `failOpen: true` to continue without the check; every other error still fails. |
 | A tool is missing from `autessaTools()` | The key can't run it, the firewall withheld its definition, or `only` / `exclude` filtered it. |
 | The model gets "This key has more than one card" | Pass `cardId` to `autessaCardTools()`, or let the model pick one from `list_payment_cards`. |
 
@@ -1161,7 +1179,7 @@ npm install
 npm run check      # typecheck, tests, build
 ```
 
-`package.json` declares `@autessa/core`, `@autessa/cards`, `@autessa/firewall`, `@autessa/agents`, `@autessa/synth` and `@autessa/evals` as `^0.1.0` ranges, and they come from npm.
+`package.json` declares `@autessa/core`, `@autessa/cards`, `@autessa/firewall`, `@autessa/agents`, `@autessa/synth` and `@autessa/evals` as `^0.2.0` ranges, and they come from npm.
 
 ## Glossary
 
@@ -1170,9 +1188,9 @@ npm run check      # typecheck, tests, build
 | **Agent** | An AI agent in Autessa: instructions, a model, tools, optional memory and knowledge table, and a firewall policy. It runs on Autessa; `autessaAgentTool()` talks to one. |
 | **Agent Cards** | Payment cards for AI agents. The agent asks to pay; Autessa checks limits and rules, a person approves when needed, and the agent gets a single-use card, a subscription card or a bill payment from the company's prepaid balance. |
 | **Agent tools** | Autessa's built-in tools (such as `send_sms`, `request_approval`, `drive_search`) plus your company's own, run through `/clients/agent-tools/{name}/invoke`. |
-| **AI Application Firewall** | Autessa's firewall for AI agents. It checks user input, tool calls, tool results, replies, voice and tool definitions, and answers allow, flag, challenge, require approval, block or duress. Also the name of its page in the web app. |
+| **AI Application Firewall** | Autessa's firewall for AI agents. It checks user input, tool calls, tool results, replies, voice and tool definitions, and answers allow, flag, challenge, require approval or block. Also the name of its page in the web app. |
 | **API key** | A key a company admin creates in Settings → API keys, with chosen permissions (for example "Pay with Agent Cards"). Format `<keyId>:<secret>`. |
-| **Audit-only** | A `streamMode` that streams the reply at once and checks it only afterwards, to record what the policy says. Nothing is stopped. Formerly `passthrough`. |
+| **Audit-only** | A `streamMode` that streams the reply at once and checks it only afterwards, to record what the policy says. Nothing is stopped. |
 | **AutessaDB** | Autessa's database. Its tables hold rows with typed columns, row security and optional vector search. |
 | **Buffer** | The default `streamMode`: the streamed reply is held until it is checked, so a blocked reply is never shown and a blocked tool call never runs. |
 | **CDK** | The Autessa Cloud Development Kit: manages all your Autessa resources as code, across as many tenants as you run. |
@@ -1181,19 +1199,19 @@ npm run check      # typecheck, tests, build
 | **Company admin** | A member who can create API keys and deploy keys, bind Agent Cards, and approve changed tool definitions. |
 | **Developer key** | Your own key from "Get a free API key". It acts as you and reaches only what you can open. Format `<keyId>:<secret>`. |
 | **Drive** | Autessa file storage you can search and read. |
-| **Duress** | A firewall verdict meaning the person used their duress word. Look normal to them, but don't run the guarded step; tell the model only "That isn't available right now." |
+| **Duress word** | A word that looks like a normal answer but tells your team the person is being forced. Your agent's key can't see that it was used: see [Alerts](#alerts). |
 | **Enforce** | The firewall policy mode in which verdicts take effect. Until a policy is set to Enforce, it only reports (`enforced: false`). |
 | **Evals** | Grading conversations against expected outcomes, and attack-testing agents with the attack simulator. |
 | **Firewall policy** | The rules the firewall applies: mode, sections, rules, thresholds, safe reply. A company has a default policy; named policies and per-agent overrides are possible. |
-| **FLAG** | A firewall action: go on, but record the step for review. A new account's policy only flags. |
+| **FLAG** | A firewall action: go on, but record the step for review. |
 | **Idempotency key** | A header on every POST that stays the same across retries, so a retried action runs only once. |
 | **Middleware** | AI SDK code that runs around every call to a model. `autessaFirewall()` returns one; `wrapLanguageModel` applies it. |
 | **Monitor mode** | A firewall policy that is not enforcing: verdicts say what it would do, and nothing is stopped. |
 | **Phase** | The point of a turn a firewall check covers: `USER_INPUT`, `TOOL_CALL`, `TOOL_RESULT`, `FINAL_RESPONSE`, `VOICE`, `TOOL_DEFINITIONS`. |
-| **Safe reply** | The firewall policy's own reply to show instead of a blocked or challenged message (`safeReply`). The middleware's `safeReply` option is the fallback. |
-| **Session id** | Your id for one conversation, sent with every firewall check so checks that span calls line up. |
-| **Session store** | Where the middleware remembers, per session, what it stopped or masked and any duress answer (`store`). |
-| **Stops** | The helper that says a step must not go ahead: an enforced BLOCK, CHALLENGE or REQUIRE_APPROVAL, or an enforced DURESS at a tool call or result. |
+| **Safe reply** | The firewall policy's own reply to show instead of a stopped message. The middleware's `safeReply` option is the fallback. |
+| **Session id** | Your id for one conversation (the chat id). The SDK turns it into a signed id and sends that with every firewall check, so checks that span calls line up. |
+| **Session store** | Where the middleware remembers, per session, what it stopped or masked (`store`). |
+| **Stops** | The helper that says a step must not go ahead: every enforced action other than ALLOW and FLAG. |
 | **Subject id** | Your stable id for the end user, sent to the firewall for per-person checks, unusual-request baselines and disclosure limits. |
 | **Synthetic data** | Made-up rows generated by Autessa from a description, so tests never use customer data. |
 | **Table** | An AutessaDB table. |

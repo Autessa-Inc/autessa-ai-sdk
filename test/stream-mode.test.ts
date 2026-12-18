@@ -1,13 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { jsonSchema, streamText, tool, wrapLanguageModel } from 'ai';
 import { MockLanguageModelV4, convertArrayToReadableStream } from 'ai/test';
 import type { LanguageModelV4StreamPart } from '@ai-sdk/provider';
 import { autessaFirewall, sharedToolDefinitionCache, type StreamMode } from '../src/index';
-import { resetDeprecationWarnings } from '../src/firewall';
 import { fakeAutessa } from './fakeAutessa';
 
-// `passthrough` is named (and documented) for what it is, audit only. The new name is
-// `audit-only`; `passthrough` keeps working as a deprecated alias that warns once.
+// `audit-only` records what the policy says and stops nothing after the model. `buffer` is the default.
 
 const usage = {
   inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
@@ -30,7 +28,7 @@ async function run(streamMode: StreamMode | undefined) {
   let deleted = 0;
   const model = wrapLanguageModel({
     model: new MockLanguageModelV4({ doStream: { stream: convertArrayToReadableStream(callParts()) } }),
-    middleware: autessaFirewall({ client: api.client, inspectToolDefinitions: false, ...(streamMode ? { streamMode } : {}) }),
+    middleware: autessaFirewall({ missingSession: 'per_call', client: api.client, inspectToolDefinitions: false, ...(streamMode ? { streamMode } : {}) }),
   });
   const result = streamText({
     model,
@@ -48,16 +46,7 @@ async function run(streamMode: StreamMode | undefined) {
   return { text, deleted, phases: api.phases() };
 }
 
-let warnings: Array<{ message: string; type?: string; code?: string }>;
-beforeEach(() => {
-  sharedToolDefinitionCache.clear();
-  resetDeprecationWarnings();
-  warnings = [];
-  vi.spyOn(process, 'emitWarning').mockImplementation(((message: string, o: { type?: string; code?: string }) => {
-    warnings.push({ message, ...o });
-  }) as never);
-});
-afterEach(() => vi.restoreAllMocks());
+beforeEach(() => sharedToolDefinitionCache.clear());
 
 describe('streamMode', () => {
   it("'audit-only' only records: the blocked reply is shown and the blocked tool call runs (as documented)", async () => {
@@ -66,27 +55,14 @@ describe('streamMode', () => {
     expect(r.deleted).toBe(1);
     // Checked once at the end: the same inspect calls as buffer mode.
     expect(r.phases).toEqual(['USER_INPUT', 'TOOL_CALL', 'FINAL_RESPONSE']);
-    expect(warnings).toEqual([]);
   });
 
-  it("'passthrough' still works, exactly as 'audit-only', and warns once per process", async () => {
-    const old = await run('passthrough');
-    expect(old.text).toBe('Deleting now.');
-    expect(old.deleted).toBe(1);
-    expect(old.phases).toEqual(['USER_INPUT', 'TOOL_CALL', 'FINAL_RESPONSE']);
-    await run('passthrough');
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toMatchObject({ type: 'DeprecationWarning', code: 'AUTESSA_STREAM_PASSTHROUGH' });
-    expect(warnings[0]!.message).toMatch(/'passthrough' is deprecated; use 'audit-only'/);
-  });
-
-  it("the default ('buffer') is unchanged: the blocked reply is replaced and the blocked call never runs", async () => {
+  it("the default ('buffer'): the blocked reply is replaced and the blocked call never runs", async () => {
     for (const mode of [undefined, 'buffer'] as const) {
       const r = await run(mode);
       expect(r.text).not.toContain('Deleting now.');
       expect(r.deleted).toBe(0);
       expect(r.phases).toEqual(['USER_INPUT', 'TOOL_CALL', 'FINAL_RESPONSE']);
     }
-    expect(warnings).toEqual([]);
   });
 });

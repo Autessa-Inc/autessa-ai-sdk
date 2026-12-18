@@ -27,7 +27,7 @@ function agentApi(options: { failCreate?: number } = {}) {
 describe('autessaAgentTool', () => {
   it('keeps one Autessa conversation across tool calls in a generateText run', async () => {
     const api = agentApi();
-    const billing = autessaAgentTool({ agentId: 'ag_billing', client: api.client, description: 'Answers billing questions' });
+    const billing = autessaAgentTool({ sessionId: 'session-1', agentId: 'ag_billing', client: api.client, description: 'Answers billing questions' });
     let step = 0;
     const model = new MockLanguageModelV4({
       doGenerate: async () => {
@@ -87,7 +87,7 @@ describe('autessaAgentTool', () => {
 
   it('returns errors to the model as data and retries opening on the next call', async () => {
     const api = agentApi({ failCreate: 1 });
-    const t = autessaAgentTool({ agentId: 'ag_missing', client: api.client });
+    const t = autessaAgentTool({ missingSession: 'per_call', agentId: 'ag_missing', client: api.client });
     const failed = (await t.execute!({ message: 'hi' }, opts)) as any;
     expect(failed.error).toMatch(/Agent not found/);
     expect(failed.reply).toBeUndefined();
@@ -97,7 +97,7 @@ describe('autessaAgentTool', () => {
 
   it('starts a new conversation after reset()', async () => {
     const api = agentApi();
-    const t = autessaAgentTool({ agentId: 'ag_1', client: api.client });
+    const t = autessaAgentTool({ missingSession: 'per_call', agentId: 'ag_1', client: api.client });
     await t.execute!({ message: 'one' }, opts);
     t.reset();
     expect(await t.execute!({ message: 'two' }, opts)).toEqual({ reply: 'Re conv_2: two', conversationId: 'conv_2' });

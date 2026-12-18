@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { generateText } from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
-import { autessaTools, sharedToolDefinitionCache } from '../src/index';
+import { autessaTools, Firewall, sharedToolDefinitionCache } from '../src/index';
 import { fakeAutessa } from './fakeAutessa';
 
 const agentTools = [
@@ -11,18 +11,35 @@ const agentTools = [
 ];
 
 describe('autessaTools', () => {
+  it('raises for a conversation id the core refuses, and for an answer that is not a verdict', async () => {
+    const api = fakeAutessa({ tools: agentTools });
+    await expect(autessaTools({ client: api.client, sessionId: 'demo' })).rejects.toMatchObject({ code: 'CONVERSATION_ID_PLACEHOLDER' });
+    const broken = fakeAutessa({ tools: agentTools, verdicts: { TOOL_DEFINITIONS: { ok: true } } });
+    await expect(autessaTools({ client: broken.client, sessionId: 'conversation-7' })).rejects.toMatchObject({ code: 'BAD_RESPONSE' });
+  });
+
+  it('shares the sessions of a Firewall it is given', async () => {
+    const api = fakeAutessa({ tools: agentTools });
+    const firewall = new Firewall(api.client);
+    await autessaTools({ firewall, sessionId: 'conversation-8', policyName: 'a' });
+    await autessaTools({ firewall, sessionId: 'conversation-8', policyName: 'b' });
+    expect(api.phases()).toEqual(['TOOL_DEFINITIONS', 'TOOL_DEFINITIONS']);
+    expect(api.started).toHaveLength(1);
+  });
+
   beforeEach(() => sharedToolDefinitionCache.clear());
 
   it('loads agent tools, checks their definitions and drops blocked ones', async () => {
     const api = fakeAutessa({
       tools: agentTools,
-      verdicts: { TOOL_DEFINITIONS: { action: 'FLAG', findings: [{ kind: 'EXCESSIVE_PERMISSION', toolName: 'export_all_rows', action: 'BLOCK' }] } },
+      verdicts: { TOOL_DEFINITIONS: { action: 'BLOCK', findings: [{ kind: 'EXCESSIVE_PERMISSION', toolName: 'export_all_rows', action: 'BLOCK' }] } },
     });
-    const tools = await autessaTools({ client: api.client, include: ['builtin', 'tenant'] });
+    const tools = await autessaTools({ client: api.client, include: ['builtin', 'tenant'], sessionId: 'conversation-7', subjectId: 'user-1' });
+    expect(api.started).toEqual([{ conversationId: 'conversation-7', subjectId: 'user-1' }]);
     expect(Object.keys(tools)).toEqual(['send_sms', 'drive_search']);
     expect(api.calls[0]!.path).toBe('/clients/agent-tools');
     const def = api.calls[1]!.body;
-    expect(def.phase).toBe('TOOL_DEFINITIONS');
+    expect(def).toMatchObject({ phase: 'TOOL_DEFINITIONS', subjectId: 'user-1' });
     expect(def.tools.map((t: any) => t.server)).toEqual(['autessa', 'autessa', 'autessa']);
     expect(tools['send_sms']!.description).toBe('Send a text message');
   });
@@ -42,14 +59,14 @@ describe('autessaTools', () => {
           ? { output: { messageId: 'sms_1' }, isError: false }
           : { output: 'Number is not SMS capable', isError: true },
     });
-    const tools = await autessaTools({ client: api.client, inspectDefinitions: false, sessionId: 'conv-5' });
+    const tools = await autessaTools({ client: api.client, inspectDefinitions: false, sessionId: 'conversation-5' });
     const exec = tools['send_sms']!.execute!;
     const opts = { toolCallId: 'x', messages: [], context: {} } as never;
     expect(await exec({ to: '+15555550123', body: 'Shipped' }, opts)).toEqual({ messageId: 'sms_1' });
     expect(await exec({ to: '+15555550000', body: 'Shipped' }, opts)).toEqual({ error: 'Number is not SMS capable' });
     const inv = api.calls.find((c) => c.path.endsWith('/invoke'))!;
     expect(inv.path).toBe('/clients/agent-tools/send_sms/invoke');
-    expect(inv.body).toEqual({ input: { to: '+15555550123', body: 'Shipped' }, sessionId: 'conv-5' });
+    expect(inv.body).toEqual({ input: { to: '+15555550123', body: 'Shipped' }, sessionId: 'conversation-5' });
   });
 
   it('returns input errors to the model as data and throws key errors', async () => {

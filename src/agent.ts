@@ -1,6 +1,7 @@
 import { jsonSchema, tool, type Tool } from 'ai';
-import { AutessaError, type AutessaClient, type AutessaClientOptions, randomUUID } from '@autessa/core';
+import { AutessaError, type AutessaClient, type AutessaClientOptions } from '@autessa/core';
 import { Agents, type SendOptions } from '@autessa/agents';
+import { resolveMissingSession, sessionWhenMissing, type MissingSession } from './session';
 
 export interface AutessaAgentToolOptions {
   /** The deployed Autessa agent to call. Your key must be allowed to use it. */
@@ -11,10 +12,15 @@ export interface AutessaAgentToolOptions {
   client?: AutessaClient | AutessaClientOptions;
   /**
    * Ties the agent conversation to yours. Every call with the same session id continues one Autessa
-   * conversation. Without one, this tool makes an id once and reuses it, so create one tool per conversation.
-   * The agent's tools see it as the `externalId` environment variable.
+   * conversation. Create one tool per conversation. The agent's tools see it as the `externalId` environment
+   * variable. With none, see `missingSession`.
    */
   sessionId?: string;
+  /**
+   * What to do when there is no `sessionId`. `refuse` (default) throws a `TypeError` before the agent is called.
+   * `per_call` sends a new `externalId` with every message (and warns once per process).
+   */
+  missingSession?: MissingSession;
   /** Extra values the agent's tools see as environment variables. */
   metadata?: Record<string, string | number | boolean>;
   /** Values for the agent's prompt template variables, sent on every turn. */
@@ -52,10 +58,19 @@ export type AutessaAgentTool = Tool<{ message: string }, AutessaAgentToolOutput>
  */
 export function autessaAgentTool(options: AutessaAgentToolOptions): AutessaAgentTool {
   const agents = options.agents ?? new Agents(options.client);
-  let sessionId: Promise<string> | undefined;
+  const missingSession = resolveMissingSession(options.missingSession);
   let conversation: Promise<string> | undefined;
 
-  const session = () => (sessionId ??= options.sessionId ? Promise.resolve(options.sessionId) : randomUUID());
+  const session = () =>
+    options.sessionId
+      ? Promise.resolve(options.sessionId)
+      : sessionWhenMissing(missingSession, 'Pass sessionId: <your conversation id> to autessaAgentTool().');
+
+  const environment = async (): Promise<Record<string, string>> => {
+    const env: Record<string, string> = { externalId: await session() };
+    for (const [k, v] of Object.entries(options.metadata ?? {})) env[k] = String(v);
+    return env;
+  };
 
   const sendOptions = (): SendOptions =>
     options.promptTemplateVariables ? { promptTemplateVariables: options.promptTemplateVariables } : {};
@@ -63,6 +78,7 @@ export function autessaAgentTool(options: AutessaAgentToolOptions): AutessaAgent
   // The first call opens the conversation; calls that arrive while it opens wait for it, so one session never
   // opens two. A failed open is forgotten, so the next call tries again.
   const send = async (message: string) => {
+    const env = await environment(); // before the agent is called, so a missing session id stops here
     if (!conversation) {
       const opened = agents.create(options.agentId);
       conversation = opened;
@@ -70,11 +86,10 @@ export function autessaAgentTool(options: AutessaAgentToolOptions): AutessaAgent
         if (conversation === opened) conversation = undefined;
       });
       const id = await opened;
-      const env: Record<string, string> = { externalId: await session() };
-      for (const [k, v] of Object.entries(options.metadata ?? {})) env[k] = String(v);
       return agents.send(id, message, { ...sendOptions(), environmentVariables: env }, options.agentId);
     }
-    return agents.send(await conversation, message, sendOptions(), options.agentId);
+    const again = missingSession === 'per_call' && !options.sessionId ? { environmentVariables: env } : {};
+    return agents.send(await conversation, message, { ...sendOptions(), ...again }, options.agentId);
   };
 
   const t = tool({
@@ -103,7 +118,6 @@ export function autessaAgentTool(options: AutessaAgentToolOptions): AutessaAgent
     conversationId: async () => (conversation ? conversation.catch(() => undefined) : undefined),
     reset: () => {
       conversation = undefined;
-      sessionId = undefined;
     },
   }) as AutessaAgentTool;
 }

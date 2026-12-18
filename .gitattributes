@@ -1,0 +1,2 @@
+test/scenarios export-ignore
+test/scenarios.test.ts export-ignore
